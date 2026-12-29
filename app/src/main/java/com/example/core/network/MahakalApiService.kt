@@ -9,6 +9,7 @@ import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.Header
 import retrofit2.http.POST
+import retrofit2.http.Query
 
 /**
  * Authoritative Production HTTPS Retrofit API Service for MAHAKAL Cloud Backend.
@@ -67,6 +68,9 @@ interface MahakalApiService {
     @GET("v1/games/my-entries")
     suspend fun getMyGameEntries(): Response<ServerResponse<List<Map<String, Any>>>>
 
+    @GET("v1/admin/games/entries")
+    suspend fun getAdminGameEntries(@Query("gameId") gameId: String): Response<ServerResponse<List<Map<String, Any>>>>
+
     @POST("v1/games/enter")
     suspend fun enterGame(
         @Header("Idempotency-Key") idempotencyKey: String,
@@ -82,6 +86,9 @@ interface MahakalApiService {
     @POST("v1/admin/agents/status")
     suspend fun updateAgentStatus(@Body request: Map<String, Any>): Response<ServerResponse<Map<String, Any>>>
 
+    @POST("v1/admin/accounts/reset-password")
+    suspend fun adminResetPassword(@Body request: Map<String, Any>): Response<ServerResponse<Map<String, Any>>>
+
     @GET("v1/admin/users")
     suspend fun getAdminUsers(): Response<ServerResponse<List<Map<String, Any>>>>
 
@@ -93,6 +100,12 @@ interface MahakalApiService {
 
     @POST("v1/agent/users")
     suspend fun createAgentUser(@Body request: Map<String, Any>): Response<ServerResponse<Map<String, Any>>>
+
+    @POST("v1/agent/users/status")
+    suspend fun updateAgentUserStatus(@Body request: Map<String, Any>): Response<ServerResponse<Map<String, Any>>>
+
+    @POST("v1/agent/users/reset-password")
+    suspend fun agentResetUserPassword(@Body request: Map<String, Any>): Response<ServerResponse<Map<String, Any>>>
 
     @POST("v1/admin/games/create")
     suspend fun createGame(@Body request: Map<String, Any>): Response<ServerResponse<Map<String, Any>>>

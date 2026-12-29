@@ -1156,4 +1156,60 @@ class MahakalRepository(
         notifDao.markAsRead(id)
         return Result.success(Unit)
     }
+
+    suspend fun adminResetPassword(targetAccountId: String, newPassword: String): Result<Unit> {
+        if (newPassword.length < 8) return Result.failure(Exception("Temporary password must be at least 8 characters"))
+        if (apiService == null) return Result.failure(Exception("API service unavailable"))
+        return try {
+            val resp = apiService.adminResetPassword(
+                mapOf("accountId" to targetAccountId, "newPassword" to newPassword)
+            )
+            if (resp.isSuccessful) Result.success(Unit)
+            else Result.failure(Exception(parseServerError(resp.errorBody()?.string(), "Failed to reset password")))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun agentResetUserPassword(targetUserId: String, newPassword: String): Result<Unit> {
+        if (newPassword.length < 8) return Result.failure(Exception("Temporary password must be at least 8 characters"))
+        if (apiService == null) return Result.failure(Exception("API service unavailable"))
+        return try {
+            val resp = apiService.agentResetUserPassword(
+                mapOf("accountId" to targetUserId, "newPassword" to newPassword)
+            )
+            if (resp.isSuccessful) Result.success(Unit)
+            else Result.failure(Exception(parseServerError(resp.errorBody()?.string(), "Failed to reset player password")))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun agentUpdateUserStatus(targetUserId: String, newStatus: String): Result<Unit> {
+        if (apiService != null) {
+            try {
+                val resp = apiService.updateAgentUserStatus(
+                    mapOf("accountId" to targetUserId, "status" to newStatus)
+                )
+                if (!resp.isSuccessful) {
+                    return Result.failure(Exception(parseServerError(resp.errorBody()?.string(), "Failed to update player status")))
+                }
+            } catch (e: Exception) {
+                return Result.failure(e)
+            }
+        }
+        userDao.updateUserStatus(targetUserId, newStatus)
+        return Result.success(Unit)
+    }
+
+    suspend fun getAdminGameEntries(gameId: String): Result<List<Map<String, Any>>> {
+        if (apiService == null) return Result.failure(Exception("API service unavailable"))
+        return try {
+            val resp = apiService.getAdminGameEntries(gameId)
+            if (resp.isSuccessful) Result.success(resp.body()?.data ?: emptyList())
+            else Result.failure(Exception(parseServerError(resp.errorBody()?.string(), "Failed to load game entries")))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 }

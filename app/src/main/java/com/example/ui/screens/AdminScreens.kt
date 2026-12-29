@@ -31,10 +31,12 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MonetizationOn
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SwapHoriz
@@ -109,6 +111,10 @@ fun AdminDashboardScreen(
     val reconciliationReport by viewModel.reconciliationReport.collectAsState()
     val analyticsReport by viewModel.analyticsReport.collectAsState()
     val securityDashboard by viewModel.securityDashboard.collectAsState()
+    val notifications by viewModel.userNotifications.collectAsState()
+    val selectedGameEntries by viewModel.selectedGameEntries.collectAsState()
+    val unreadCount = notifications.count { !it.isRead }
+    val allRecipients = remember(agents, users) { agents + users }
 
     var selectedTab by remember { mutableIntStateOf(0) }
     val tabTitles = listOf(
@@ -127,12 +133,16 @@ fun AdminDashboardScreen(
     var showCreateAgentDialog by remember { mutableStateOf(false) }
     var showTransferDialog by remember { mutableStateOf<UserEntity?>(null) }
     var showDeductDialog by remember { mutableStateOf<UserEntity?>(null) }
+    var showPickTransferRecipient by remember { mutableStateOf(false) }
+    var showPickDeductRecipient by remember { mutableStateOf(false) }
     var showUserDetailsDialog by remember { mutableStateOf<UserEntity?>(null) }
     var showChangePasswordDialog by remember { mutableStateOf(false) }
     var showCreateGameDialog by remember { mutableStateOf(false) }
     var showEditGameDialog by remember { mutableStateOf<GameEntity?>(null) }
     var showConfigApiDialog by remember { mutableStateOf<GameEntity?>(null) }
     var showDeclareResultDialog by remember { mutableStateOf<GameEntity?>(null) }
+    var showGameEntriesDialog by remember { mutableStateOf<GameEntity?>(null) }
+    var showNotificationsDialog by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -173,6 +183,22 @@ fun AdminDashboardScreen(
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.material3.BadgedBox(
+                        badge = {
+                            if (unreadCount > 0) {
+                                androidx.compose.material3.Badge(containerColor = CrimsonRed, contentColor = Color.White) {
+                                    Text("$unreadCount")
+                                }
+                            }
+                        }
+                    ) {
+                        IconButton(
+                            onClick = { showNotificationsDialog = true },
+                            modifier = Modifier.testTag("admin_notifications_button")
+                        ) {
+                            Icon(Icons.Default.Notifications, contentDescription = "Notifications", tint = GoldPrimary)
+                        }
+                    }
                     IconButton(
                         onClick = { viewModel.syncFromBackend("ADMIN") },
                         modifier = Modifier.testTag("admin_sync_button")
@@ -198,8 +224,8 @@ fun AdminDashboardScreen(
             BalanceCard(
                 user = admin,
                 onTransferCoins = {
-                    if (agents.isNotEmpty()) {
-                        showTransferDialog = agents.first()
+                    if (allRecipients.isNotEmpty()) {
+                        showPickTransferRecipient = true
                     }
                 }
             )
@@ -264,8 +290,8 @@ fun AdminDashboardScreen(
                     admin = admin,
                     agents = agents,
                     users = users,
-                    onTransferCoins = { if (agents.isNotEmpty()) showTransferDialog = agents.first() },
-                    onDeductCoins = { if (agents.isNotEmpty()) showDeductDialog = agents.first() }
+                    onTransferCoins = { if (allRecipients.isNotEmpty()) showPickTransferRecipient = true },
+                    onDeductCoins = { if (allRecipients.isNotEmpty()) showPickDeductRecipient = true }
                 )
                 4 -> AdminTransactionsTab(
                     transactions = transactions
@@ -280,7 +306,11 @@ fun AdminDashboardScreen(
                     },
                     onConfigApi = { showConfigApiDialog = it },
                     onDeclareResult = { showDeclareResultDialog = it },
-                    onCancelGame = { game -> viewModel.cancelGame(game.id, "Cancelled by Administrator") }
+                    onCancelGame = { game -> viewModel.cancelGame(game.id, "Cancelled by Administrator") },
+                    onViewEntries = { game ->
+                        viewModel.loadGameEntries(game.id)
+                        showGameEntriesDialog = game
+                    }
                 )
                 6 -> AdminGameAnalyticsTab(
                     games = games,
@@ -525,7 +555,16 @@ fun AdminDashboardScreen(
     showUserDetailsDialog?.let { targetUser ->
         UserDetailsDialog(
             user = targetUser,
-            onDismiss = { showUserDetailsDialog = null }
+            onDismiss = { showUserDetailsDialog = null },
+            onResetPassword = { newPw -> viewModel.resetAccountPassword(targetUser.id, newPw) },
+            onToggleStatus = {
+                if (targetUser.role == "AGENT") {
+                    viewModel.toggleAgentStatus(targetUser)
+                } else {
+                    val newSt = if (targetUser.status == "ACTIVE") "DISABLED" else "ACTIVE"
+                    viewModel.toggleUserStatus(targetUser.id, newSt)
+                }
+            }
         )
     }
 
@@ -948,6 +987,100 @@ fun AdminDashboardScreen(
             }
         )
     }
+    if (showPickTransferRecipient) {
+        RecipientPickerDialog(
+            title = "Select Account to Credit",
+            recipients = allRecipients,
+            onDismiss = { showPickTransferRecipient = false },
+            onSelect = {
+                showPickTransferRecipient = false
+                showTransferDialog = it
+            }
+        )
+    }
+
+    if (showPickDeductRecipient) {
+        RecipientPickerDialog(
+            title = "Select Account to Recall Coins",
+            recipients = allRecipients,
+            onDismiss = { showPickDeductRecipient = false },
+            onSelect = {
+                showPickDeductRecipient = false
+                showDeductDialog = it
+            }
+        )
+    }
+
+    if (showNotificationsDialog) {
+        AlertDialog(
+            onDismissRequest = { showNotificationsDialog = false },
+            containerColor = DarkSurfaceCard,
+            title = { Text("Notifications ($unreadCount unread)", color = GoldPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Box(modifier = Modifier.fillMaxWidth().height(280.dp)) {
+                    NotificationsView(
+                        notifications = notifications,
+                        onMarkRead = { viewModel.markNotificationRead(it) }
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showNotificationsDialog = false }) {
+                    Text("CLOSE", color = GoldPrimary, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    showGameEntriesDialog?.let { game ->
+        AlertDialog(
+            onDismissRequest = { showGameEntriesDialog = null },
+            containerColor = DarkSurfaceCard,
+            title = { Text("Entries: ${game.title}", color = GoldPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                if (selectedGameEntries.isEmpty()) {
+                    Text("No player entries recorded for this contest yet.", color = TextSecondary, fontSize = 13.sp)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().height(300.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(selectedGameEntries) { entry ->
+                            val loginId = (entry["user_login_id"] ?: entry["user_full_name"] ?: entry["user_id"] ?: "Player").toString()
+                            val optCode = (entry["option_code"] ?: entry["option_id"] ?: "-").toString()
+                            val stake = (entry["coin_amount"] as? Number)?.toLong() ?: entry["coin_amount"]?.toString()?.toLongOrNull() ?: 0L
+                            val reward = (entry["reward_amount"] as? Number)?.toLong() ?: entry["reward_amount"]?.toString()?.toLongOrNull() ?: 0L
+                            val status = (entry["status"] ?: "CONFIRMED").toString()
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = CardDefaults.cardColors(containerColor = DarkSurfaceVariant),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("@$loginId • Pick [$optCode]", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                        Text("Stake: ${formatCoins(stake)} • Status: $status", color = TextSecondary, fontSize = 11.sp)
+                                    }
+                                    if (reward > 0L) {
+                                        Text("+${formatCoins(reward)}", color = EmeraldGreen, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showGameEntriesDialog = null }) {
+                    Text("CLOSE", color = GoldPrimary, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -962,6 +1095,85 @@ fun AdminDashboardView(
 }
 
 @Composable
+fun RecipientPickerDialog(
+    title: String,
+    recipients: List<UserEntity>,
+    onDismiss: () -> Unit,
+    onSelect: (UserEntity) -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(recipients, query) {
+        val q = query.trim().lowercase(Locale.US)
+        if (q.isEmpty()) recipients
+        else recipients.filter {
+            it.fullName.lowercase(Locale.US).contains(q) ||
+                it.username.lowercase(Locale.US).contains(q) ||
+                it.role.lowercase(Locale.US).contains(q)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = DarkSurfaceCard,
+        title = { Text(title, color = GoldPrimary, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text("Search name, @id, or role") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = TextSecondary) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("recipient_picker_search"),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = GoldPrimary,
+                        unfocusedBorderColor = BorderStroke,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    )
+                )
+                if (filtered.isEmpty()) {
+                    Text("No matching accounts found.", color = TextSecondary, fontSize = 13.sp)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().height(260.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(filtered, key = { it.id }) { acct ->
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelect(acct) },
+                                colors = CardDefaults.cardColors(containerColor = DarkBackground),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, BorderStroke),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("${acct.fullName} (${acct.role})", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        Text("@${acct.username} • ${acct.status}", color = TextSecondary, fontSize = 11.sp)
+                                    }
+                                    Text(formatCoins(acct.balance), color = GoldPrimary, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("CANCEL", color = TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
 fun AdminAgentsList(
     agents: List<UserEntity>,
     onAddAgent: () -> Unit,
@@ -970,6 +1182,17 @@ fun AdminAgentsList(
     onToggleStatus: (UserEntity) -> Unit,
     onViewDetails: (UserEntity) -> Unit
 ) {
+    var searchQuery by remember { mutableStateOf("") }
+    val filteredAgents = remember(agents, searchQuery) {
+        val q = searchQuery.trim().lowercase(Locale.US)
+        if (q.isEmpty()) agents
+        else agents.filter {
+            it.fullName.lowercase(Locale.US).contains(q) ||
+                it.username.lowercase(Locale.US).contains(q) ||
+                it.status.lowercase(Locale.US).contains(q)
+        }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -981,7 +1204,7 @@ fun AdminAgentsList(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "APPOINTED AGENTS (${agents.size})",
+                    text = "APPOINTED AGENTS (${filteredAgents.size}/${agents.size})",
                     style = MaterialTheme.typography.titleMedium,
                     color = GoldLight,
                     fontWeight = FontWeight.Bold
@@ -999,7 +1222,24 @@ fun AdminAgentsList(
             }
         }
 
-        items(agents) { agent ->
+        item {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                label = { Text("Search agents by name, @id, or status") },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = TextSecondary) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("admin_agents_search"),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = GoldPrimary,
+                    unfocusedBorderColor = BorderStroke,
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary
+                )
+            )
+        }
+
+        items(filteredAgents) { agent ->
             Card(
                 modifier = Modifier.fillMaxWidth().clickable { onViewDetails(agent) },
                 colors = CardDefaults.cardColors(containerColor = DarkSurfaceCard),
@@ -1112,7 +1352,8 @@ fun AdminGamesList(
     onToggleStatus: (GameEntity) -> Unit,
     onConfigApi: (GameEntity) -> Unit,
     onDeclareResult: (GameEntity) -> Unit,
-    onCancelGame: (GameEntity) -> Unit = {}
+    onCancelGame: (GameEntity) -> Unit = {},
+    onViewEntries: (GameEntity) -> Unit = {}
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -1246,6 +1487,19 @@ fun AdminGamesList(
                         ) {
                             Text("API", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Button(
+                        onClick = { onViewEntries(game) },
+                        colors = ButtonDefaults.buttonColors(containerColor = DarkBackground, contentColor = GoldLight),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, BorderStroke),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.ReceiptLong, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("ENTRIES", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
 
                     if (game.status !in setOf("COMPLETED", "SETTLED", "CANCELLED")) {
@@ -1482,6 +1736,18 @@ fun AdminUsersList(
     onToggleStatus: (UserEntity) -> Unit,
     onViewDetails: (UserEntity) -> Unit
 ) {
+    var searchQuery by remember { mutableStateOf("") }
+    val filteredUsers = remember(users, searchQuery) {
+        val q = searchQuery.trim().lowercase(Locale.US)
+        if (q.isEmpty()) users
+        else users.filter {
+            it.fullName.lowercase(Locale.US).contains(q) ||
+                it.username.lowercase(Locale.US).contains(q) ||
+                it.status.lowercase(Locale.US).contains(q) ||
+                (it.agentId?.lowercase(Locale.US)?.contains(q) == true)
+        }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1493,7 +1759,7 @@ fun AdminUsersList(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "REGISTERED USERS DIRECTORY (${users.size})",
+                    text = "REGISTERED USERS DIRECTORY (${filteredUsers.size}/${users.size})",
                     style = MaterialTheme.typography.titleMedium,
                     color = GoldLight,
                     fontWeight = FontWeight.Bold
@@ -1501,7 +1767,24 @@ fun AdminUsersList(
             }
         }
 
-        items(users) { player ->
+        item {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                label = { Text("Search users by name, @id, agent, or status") },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = TextSecondary) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("admin_users_search"),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = GoldPrimary,
+                    unfocusedBorderColor = BorderStroke,
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary
+                )
+            )
+        }
+
+        items(filteredUsers) { player ->
             Card(
                 modifier = Modifier.fillMaxWidth().clickable { onViewDetails(player) },
                 colors = CardDefaults.cardColors(containerColor = DarkSurfaceCard),
@@ -1972,8 +2255,13 @@ fun AdminSettingsTab(
 @Composable
 fun UserDetailsDialog(
     user: UserEntity,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onResetPassword: ((String) -> Unit)? = null,
+    onToggleStatus: (() -> Unit)? = null
 ) {
+    var tempPassword by remember(user.id) { mutableStateOf("") }
+    var showResetField by remember(user.id) { mutableStateOf(false) }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = DarkSurfaceCard,
@@ -1988,6 +2276,63 @@ fun UserDetailsDialog(
                 Text("Holding Balance: ${formatCoins(user.balance)}", color = GoldPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 if (user.agentId != null) {
                     Text("Parent Agent Node: ${user.agentId}", color = TextSecondary, fontSize = 12.sp)
+                }
+                if (onToggleStatus != null) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Button(
+                        onClick = {
+                            onToggleStatus()
+                            onDismiss()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (user.status == "ACTIVE") CrimsonRed.copy(alpha = 0.2f) else EmeraldGreen.copy(alpha = 0.2f),
+                            contentColor = if (user.status == "ACTIVE") CrimsonRed else EmeraldGreen
+                        ),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, if (user.status == "ACTIVE") CrimsonRed else EmeraldGreen),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (user.status == "ACTIVE") "DISABLE ACCOUNT" else "ENABLE ACCOUNT", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                if (onResetPassword != null) {
+                    if (!showResetField) {
+                        Button(
+                            onClick = { showResetField = true },
+                            colors = ButtonDefaults.buttonColors(containerColor = DarkBackground, contentColor = GoldLight),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, BorderStroke),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("RESET PASSWORD", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = tempPassword,
+                            onValueChange = { tempPassword = it },
+                            label = { Text("New Temp Password (min 8 chars)") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = GoldPrimary,
+                                unfocusedBorderColor = BorderStroke,
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary
+                            )
+                        )
+                        Button(
+                            onClick = {
+                                if (tempPassword.length >= 8) {
+                                    onResetPassword(tempPassword)
+                                    onDismiss()
+                                }
+                            },
+                            enabled = tempPassword.length >= 8,
+                            colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary, contentColor = Color.Black),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("CONFIRM RESET", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
         },

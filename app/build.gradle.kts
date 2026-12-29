@@ -81,7 +81,7 @@ android {
         }
         debug {
             isMinifyEnabled = false
-            buildConfigField("String", "API_BASE_URL", "\"https://dev-api.mahakal.internal/v1\"")
+            buildConfigField("String", "API_BASE_URL", "\"https://mahakal-qo14.onrender.com\"")
             buildConfigField("String", "APP_ENV", "\"development\"")
         }
     }

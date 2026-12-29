@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ExitToApp
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.ReceiptLong
@@ -313,7 +314,7 @@ fun UserDashboardScreen(
                             onClick = { showNotificationsDialog = true },
                             modifier = Modifier.testTag("user_notifications_button")
                         ) {
-                            Icon(Icons.Default.Stars, contentDescription = "Notifications", tint = GoldPrimary)
+                            Icon(Icons.Default.Notifications, contentDescription = "Notifications", tint = GoldPrimary)
                         }
                     }
                     IconButton(

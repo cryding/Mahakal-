@@ -274,11 +274,30 @@ class PgConnectionPool:
             return [dict(zip(col_names, r)) for r in rows]
         return rows
 
+    def _is_socket_alive(self, sock):
+        try:
+            old_timeout = sock.gettimeout()
+            sock.settimeout(3.0)
+            self._execute_on_socket(sock, "SELECT 1;")
+            sock.settimeout(old_timeout)
+            return True
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            return False
+
     def checkout(self):
-        with self._lock:
-            if self._pool:
-                return self._pool.pop()
-        return self._create_connection()
+        while True:
+            sock = None
+            with self._lock:
+                if self._pool:
+                    sock = self._pool.pop()
+            if sock is None:
+                return self._create_connection()
+            if self._is_socket_alive(sock):
+                return sock
 
     def checkin(self, sock, discard=False):
         if discard:
@@ -318,15 +337,24 @@ class PgConnectionPool:
             self.checkin(sock, discard=discard)
 
     def execute(self, sql):
-        sock = self.checkout()
-        discard = False
-        try:
-            return self._execute_on_socket(sock, sql)
-        except Exception:
-            discard = True
-            raise
-        finally:
-            self.checkin(sock, discard=discard)
+        last_err = None
+        for attempt in range(2):
+            sock = self.checkout()
+            discard = False
+            try:
+                return self._execute_on_socket(sock, sql)
+            except (ConnectionResetError, BrokenPipeError, TimeoutError, OSError) as e:
+                discard = True
+                last_err = e
+                if attempt == 0:
+                    continue
+                raise
+            except Exception:
+                discard = True
+                raise
+            finally:
+                self.checkin(sock, discard=discard)
+        raise last_err
 
     def close(self):
         with self._lock:
@@ -701,10 +729,19 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
             return forwarded.split(",")[0].strip()[:64]
         return (self.client_address[0] if self.client_address else "unknown")[:64]
 
+    def _cors_origin(self):
+        allowed = [o.strip() for o in os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+        if not allowed:
+            return "*"
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin in allowed:
+            return origin
+        return allowed[0]
+
     def _send_json(self, status_code, body):
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", self._cors_origin())
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -714,9 +751,43 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def _serve_static(self, rel_path):
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        static_root = os.path.realpath(os.path.join(base_dir, "static"))
+        target = os.path.realpath(os.path.join(static_root, rel_path))
+        if not target.startswith(static_root + os.sep) or not os.path.isfile(target):
+            self._send_json(404, {"success": False, "statusCode": 404, "errorCode": "NOT_FOUND", "message": "Static asset not found"})
+            return
+        ext = os.path.splitext(target)[1].lower()
+        content_types = {
+            ".html": "text/html; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".ico": "image/x-icon",
+        }
+        ctype = content_types.get(ext, "application/octet-stream")
+        with open(target, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; img-src 'self' data:; connect-src 'self'"
+        )
+        self.send_header("Cache-Control", "no-cache" if ext in (".html", ".js", ".css") else "public, max-age=3600")
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_OPTIONS(self):
         self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", self._cors_origin())
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.end_headers()
@@ -774,6 +845,20 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
         path = parsed.path
         query = parse_qs(parsed.query)
         req_id = str(uuid.uuid4())
+
+        # Web Control Console & Static Assets
+        if path == "/favicon.ico":
+            self.send_response(204)
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            return
+        if path in ("/", "/app", "/app/", "/index.html"):
+            self._serve_static("index.html")
+            return
+        if path.startswith("/static/"):
+            rel = path[len("/static/"):]
+            self._serve_static(rel)
+            return
 
         # Health Check (real database check)
         if path == "/health":
@@ -1123,6 +1208,33 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                     },
                     "requestId": req_id,
                 })
+                return
+
+            # Admin: List Game Entries for a Contest (RBAC: ADMIN only)
+            if path in ("/v1/admin/games/entries", "/admin/games/entries"):
+                if user["role"] != "ADMIN":
+                    log_security_event("UNAUTHORIZED_ACCESS", "MEDIUM", f"Role {user['role']} denied access to {path}", req_id, actor_id=user["accountId"], actor_role=user["role"], ip_address=self._client_ip())
+                    self._send_json(403, {"success": False, "statusCode": 403, "errorCode": "FORBIDDEN", "message": "Only Administrators can view contest entries.", "requestId": req_id})
+                    return
+                game_id_filter = (query.get("gameId") or [""])[0].strip()
+                where_clause = f"WHERE e.game_id = {escape_sql(game_id_filter)}" if game_id_filter else ""
+                rows = pg_pool.execute(
+                    f"SELECT e.*, g.title AS game_title, g.reward_multiplier, "
+                    f"o.option_code, o.display_name AS option_display_name, "
+                    f"a.login_id AS user_login_id, a.full_name AS user_full_name "
+                    f"FROM game_entries e "
+                    f"LEFT JOIN games g ON e.game_id = g.game_id "
+                    f"LEFT JOIN game_options o ON e.selected_option_id = o.option_id "
+                    f"LEFT JOIN accounts a ON e.user_id = a.id "
+                    f"{where_clause} ORDER BY e.created_at DESC LIMIT 200;"
+                )
+                result = []
+                for r in rows:
+                    item = serialize_entry(r)
+                    item["user_login_id"] = r.get("user_login_id") or ""
+                    item["user_full_name"] = r.get("user_full_name") or ""
+                    result.append(item)
+                self._send_json(200, {"success": True, "statusCode": 200, "data": result, "requestId": req_id})
                 return
 
             self._send_json(404, {"success": False, "statusCode": 404, "errorCode": "NOT_FOUND", "message": f"Endpoint {path} not found", "requestId": req_id})
@@ -2269,6 +2381,101 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"success": True, "statusCode": 200, "data": None, "requestId": req_id})
                 return
 
+            # Admin: Reset Account Password (forces password change & revokes all sessions)
+            if path in ("/v1/admin/accounts/reset-password", "/admin/accounts/reset-password"):
+                if user["role"] != "ADMIN":
+                    log_security_event("UNAUTHORIZED_ACCESS", "MEDIUM", f"Role {user['role']} denied access to {path}", req_id, actor_id=user["accountId"], actor_role=user["role"], ip_address=self._client_ip())
+                    self._send_json(403, {"success": False, "statusCode": 403, "errorCode": "FORBIDDEN", "message": "Only Administrators can reset account passwords.", "requestId": req_id})
+                    return
+                target_id = str(data.get("accountId") or "").strip()
+                new_password = data.get("newPassword", "")
+                if not target_id or not isinstance(new_password, str) or len(new_password) < 8:
+                    self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "VALIDATION_ERROR", "message": "accountId and newPassword (min 8 characters) are required.", "requestId": req_id})
+                    return
+                if target_id == user["accountId"]:
+                    self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "VALIDATION_ERROR", "message": "Use /v1/auth/change-password to update your own password.", "requestId": req_id})
+                    return
+                target_rows = pg_pool.execute(f"SELECT id, role, login_id FROM accounts WHERE id = {escape_sql(target_id)};")
+                if not target_rows:
+                    self._send_json(404, {"success": False, "statusCode": 404, "errorCode": "ACCOUNT_NOT_FOUND", "message": "Target account not found.", "requestId": req_id})
+                    return
+                new_salt = os.urandom(16).hex()
+                new_hash = hash_password(new_password, new_salt)
+                now = int(time.time() * 1000)
+                with pg_pool.transaction() as conn:
+                    conn.execute(
+                        f"UPDATE accounts SET password_hash = {escape_sql(new_hash)}, salt = {escape_sql(new_salt)}, "
+                        f"must_change_password = TRUE, failed_login_attempts = 0, locked_until = NULL, "
+                        f"password_changed_at = {now}, updated_at = {now} WHERE id = {escape_sql(target_id)};"
+                    )
+                    conn.execute(f"UPDATE sessions SET is_revoked = TRUE WHERE account_id = {escape_sql(target_id)};")
+                create_notification(target_id, target_rows[0]["role"], "SECURITY_ALERT", "Password Reset", "An administrator reset your password. Please change it after signing in.", "WARNING", "ACCOUNT", target_id)
+                log_audit(user["accountId"], user["role"], "PASSWORD_RESET", target_id, "ACCOUNT", req_id)
+                self._send_json(200, {"success": True, "statusCode": 200, "data": {"accountId": target_id, "mustChangePassword": True}, "requestId": req_id})
+                return
+
+            # Agent: Update Own Subordinated User Status (strict tenant isolation)
+            if path in ("/v1/agent/users/status", "/agent/users/status"):
+                if user["role"] != "AGENT":
+                    log_security_event("UNAUTHORIZED_ACCESS", "MEDIUM", f"Role {user['role']} denied access to {path}", req_id, actor_id=user["accountId"], actor_role=user["role"], ip_address=self._client_ip())
+                    self._send_json(403, {"success": False, "statusCode": 403, "errorCode": "FORBIDDEN", "message": "Only Agents can manage their subordinated users.", "requestId": req_id})
+                    return
+                target_id = str(data.get("accountId") or data.get("userId") or "").strip()
+                new_status = str(data.get("status") or "").upper()
+                if not target_id or new_status not in VALID_ACCOUNT_STATUSES:
+                    self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "VALIDATION_ERROR", "message": "Valid userId and status (ACTIVE, SUSPENDED, DISABLED) required.", "requestId": req_id})
+                    return
+                target_rows = pg_pool.execute(f"SELECT id, role, parent_id FROM accounts WHERE id = {escape_sql(target_id)};")
+                if not target_rows:
+                    self._send_json(404, {"success": False, "statusCode": 404, "errorCode": "ACCOUNT_NOT_FOUND", "message": "Target user not found.", "requestId": req_id})
+                    return
+                if target_rows[0]["role"] != "USER" or target_rows[0]["parent_id"] != user["accountId"]:
+                    log_security_event("TENANT_ISOLATION_VIOLATION", "HIGH", f"Agent {user['accountId']} tried changing status of {target_id}", req_id, actor_id=user["accountId"], actor_role="AGENT", target_id=target_id, ip_address=self._client_ip())
+                    self._send_json(403, {"success": False, "statusCode": 403, "errorCode": "FORBIDDEN", "message": "Agents can only manage their own subordinated users.", "requestId": req_id})
+                    return
+                now = int(time.time() * 1000)
+                with pg_pool.transaction() as conn:
+                    conn.execute(f"UPDATE accounts SET status = {escape_sql(new_status)}, updated_at = {now} WHERE id = {escape_sql(target_id)};")
+                    if new_status in ("SUSPENDED", "DISABLED"):
+                        conn.execute(f"UPDATE sessions SET is_revoked = TRUE WHERE account_id = {escape_sql(target_id)};")
+                log_audit(user["accountId"], user["role"], f"USER_STATUS_{new_status}", target_id, "ACCOUNT", req_id)
+                self._send_json(200, {"success": True, "statusCode": 200, "data": {"accountId": target_id, "status": new_status}, "requestId": req_id})
+                return
+
+            # Agent: Reset Own Subordinated User Password (strict tenant isolation)
+            if path in ("/v1/agent/users/reset-password", "/agent/users/reset-password"):
+                if user["role"] != "AGENT":
+                    log_security_event("UNAUTHORIZED_ACCESS", "MEDIUM", f"Role {user['role']} denied access to {path}", req_id, actor_id=user["accountId"], actor_role=user["role"], ip_address=self._client_ip())
+                    self._send_json(403, {"success": False, "statusCode": 403, "errorCode": "FORBIDDEN", "message": "Only Agents can reset passwords for their users.", "requestId": req_id})
+                    return
+                target_id = str(data.get("accountId") or data.get("userId") or "").strip()
+                new_password = data.get("newPassword", "")
+                if not target_id or not isinstance(new_password, str) or len(new_password) < 8:
+                    self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "VALIDATION_ERROR", "message": "userId and newPassword (min 8 characters) are required.", "requestId": req_id})
+                    return
+                target_rows = pg_pool.execute(f"SELECT id, role, parent_id FROM accounts WHERE id = {escape_sql(target_id)};")
+                if not target_rows:
+                    self._send_json(404, {"success": False, "statusCode": 404, "errorCode": "ACCOUNT_NOT_FOUND", "message": "Target user not found.", "requestId": req_id})
+                    return
+                if target_rows[0]["role"] != "USER" or target_rows[0]["parent_id"] != user["accountId"]:
+                    log_security_event("TENANT_ISOLATION_VIOLATION", "HIGH", f"Agent {user['accountId']} tried resetting password of {target_id}", req_id, actor_id=user["accountId"], actor_role="AGENT", target_id=target_id, ip_address=self._client_ip())
+                    self._send_json(403, {"success": False, "statusCode": 403, "errorCode": "FORBIDDEN", "message": "Agents can only reset passwords for their own subordinated users.", "requestId": req_id})
+                    return
+                new_salt = os.urandom(16).hex()
+                new_hash = hash_password(new_password, new_salt)
+                now = int(time.time() * 1000)
+                with pg_pool.transaction() as conn:
+                    conn.execute(
+                        f"UPDATE accounts SET password_hash = {escape_sql(new_hash)}, salt = {escape_sql(new_salt)}, "
+                        f"must_change_password = TRUE, failed_login_attempts = 0, locked_until = NULL, "
+                        f"password_changed_at = {now}, updated_at = {now} WHERE id = {escape_sql(target_id)};"
+                    )
+                    conn.execute(f"UPDATE sessions SET is_revoked = TRUE WHERE account_id = {escape_sql(target_id)};")
+                create_notification(target_id, "USER", "SECURITY_ALERT", "Password Reset", "Your agent reset your password. Please change it after signing in.", "WARNING", "ACCOUNT", target_id)
+                log_audit(user["accountId"], user["role"], "USER_PASSWORD_RESET", target_id, "ACCOUNT", req_id)
+                self._send_json(200, {"success": True, "statusCode": 200, "data": {"accountId": target_id, "mustChangePassword": True}, "requestId": req_id})
+                return
+
             self._send_json(404, {"success": False, "statusCode": 404, "errorCode": "NOT_FOUND", "message": f"Endpoint {path} not found", "requestId": req_id})
         except Exception as e:
             print(f"[POST ERROR] {path}: {e}")
@@ -2276,13 +2483,29 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
 
 
 def ensure_schema_extensions(pool):
-    """Apply safe idempotent additive schema upgrades for V3 fields."""
+    """Apply safe idempotent additive schema upgrades and record applied versions in schema_migrations."""
     global _has_api_link_col
+    now = int(time.time() * 1000)
     try:
+        pool.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations ("
+            "version INTEGER PRIMARY KEY, description VARCHAR(255) NOT NULL, applied_at BIGINT NOT NULL);"
+        )
         pool.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS api_link TEXT NOT NULL DEFAULT '';")
+        pool.execute("CREATE INDEX IF NOT EXISTS idx_games_status_deadline ON games(status, entry_deadline);")
+        pool.execute("CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits(window_start);")
+        for ver, desc in (
+            (1, "V1__Initial_Schema"),
+            (2, "V2__Security_Constraints"),
+            (3, "V3__Game_Api_Link_And_Hardening"),
+        ):
+            pool.execute(
+                f"INSERT INTO schema_migrations (version, description, applied_at) "
+                f"VALUES ({ver}, {escape_sql(desc)}, {now}) ON CONFLICT (version) DO NOTHING;"
+            )
         _has_api_link_col = True
     except Exception as e:
-        print(f"[SCHEMA WARN] Could not ensure games.api_link column: {e}")
+        print(f"[SCHEMA WARN] Could not ensure schema extensions: {e}")
         _has_api_link_col = False
 
 

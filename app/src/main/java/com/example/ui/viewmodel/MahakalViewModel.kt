@@ -463,11 +463,59 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
         }
     }
 
+    private val _selectedGameEntries = MutableStateFlow<List<Map<String, Any>>>(emptyList())
+    val selectedGameEntries: StateFlow<List<Map<String, Any>>> = _selectedGameEntries.asStateFlow()
+
     fun markNotificationRead(id: String) {
         viewModelScope.launch {
             val res = repository.markNotificationRead(id)
             if (res.isFailure) {
                 _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to update notification")
+            }
+        }
+    }
+
+    fun resetAccountPassword(targetAccountId: String, newPassword: String) {
+        val actor = _currentUser.value ?: return
+        viewModelScope.launch {
+            val res = when (actor.role) {
+                "ADMIN" -> repository.adminResetPassword(targetAccountId, newPassword)
+                "AGENT" -> repository.agentResetUserPassword(targetAccountId, newPassword)
+                else -> Result.failure(Exception("Not authorized to reset passwords"))
+            }
+            if (res.isSuccess) {
+                _snackbarMessage.emit("Password reset! User must change it on next sign-in.")
+            } else {
+                _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to reset password")
+            }
+        }
+    }
+
+    fun agentToggleUserStatus(targetUser: UserEntity) {
+        val actor = _currentUser.value ?: return
+        if (actor.role != "AGENT") return
+        val newStatus = if (targetUser.status == "ACTIVE") "DISABLED" else "ACTIVE"
+        viewModelScope.launch {
+            val res = repository.agentUpdateUserStatus(targetUser.id, newStatus)
+            if (res.isSuccess) {
+                _snackbarMessage.emit("Player status updated to $newStatus")
+                syncFromBackend("AGENT")
+            } else {
+                _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to update player status")
+            }
+        }
+    }
+
+    fun loadGameEntries(gameId: String) {
+        val actor = _currentUser.value ?: return
+        if (actor.role != "ADMIN") return
+        viewModelScope.launch {
+            _selectedGameEntries.value = emptyList()
+            val res = repository.getAdminGameEntries(gameId)
+            if (res.isSuccess) {
+                _selectedGameEntries.value = res.getOrNull().orEmpty()
+            } else {
+                _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to load entries")
             }
         }
     }

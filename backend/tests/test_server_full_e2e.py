@@ -425,8 +425,145 @@ def run_all():
         s, _ = http_req(base, "/v1/auth/me", token=u2_tok)
         assert s == 401
 
+        print("14. Static Web Control Console & path-traversal protection")
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", "/")
+            r = conn.getresponse()
+            body = r.read().decode("utf-8")
+            assert r.status == 200 and "MAHAKAL" in body
+            assert r.getheader("X-Frame-Options") == "DENY"
+            assert "default-src 'self'" in (r.getheader("Content-Security-Policy") or "")
+            assert r.getheader("X-Content-Type-Options") == "nosniff"
+
+            conn.request("GET", "/static/app.js")
+            r = conn.getresponse()
+            js_body = r.read().decode("utf-8")
+            assert r.status == 200 and "javascript" in (r.getheader("Content-Type") or "") and len(js_body) > 500
+
+            conn.request("GET", "/static/styles.css")
+            r = conn.getresponse()
+            assert r.status == 200 and "text/css" in (r.getheader("Content-Type") or "")
+            r.read()
+
+            conn.request("GET", "/static/../server.py")
+            r = conn.getresponse()
+            assert r.status == 404, f"Path traversal should be 404, got {r.status}"
+            r.read()
+
+            conn.request("GET", "/static/%2e%2e/server.py")
+            r = conn.getresponse()
+            assert r.status == 404, f"Encoded path traversal should be 404, got {r.status}"
+            r.read()
+        finally:
+            conn.close()
+
+        print("15. Admin game entries endpoint & RBAC enforcement")
+        s, g_entries = http_req(base, f"/v1/admin/games/entries?gameId={gid}", token=admin_tok)
+        assert s == 200 and len(g_entries["data"]) == 2, g_entries
+        assert all("user_login_id" in e and "option_code" in e and "game_title" in e for e in g_entries["data"]), g_entries
+        s, denied = http_req(base, f"/v1/admin/games/entries?gameId={gid}", token=a1_tok)
+        assert s == 403, denied
+
+        print("16. Admin password reset revokes sessions & enforces mustChangePassword")
+        s, self_rst = http_req(base, "/v1/admin/accounts/reset-password", method="POST", token=admin_tok, data={
+            "accountId": admin_id, "newPassword": "NewAdminPassword@99"
+        })
+        assert s == 422, self_rst
+        s, denied_rst = http_req(base, "/v1/admin/accounts/reset-password", method="POST", token=u1_tok, data={
+            "accountId": a1_id, "newPassword": "HackedPassword@99"
+        })
+        assert s == 403, denied_rst
+        s, rst = http_req(base, "/v1/admin/accounts/reset-password", method="POST", token=admin_tok, data={
+            "accountId": u1_id, "newPassword": "TempResetPassword@1"
+        })
+        assert s == 200 and rst["data"]["mustChangePassword"] is True, rst
+        assert http_req(base, "/v1/auth/me", token=u1_tok)[0] == 401
+        s, u1_relogin = http_req(base, "/v1/auth/login", method="POST", data={
+            "loginId": "player1", "password": "TempResetPassword@1"
+        })
+        assert s == 200 and u1_relogin["data"]["user"]["mustChangePassword"] is True, u1_relogin
+        u1_tok = u1_relogin["data"]["accessToken"]
+
+        print("17. Agent tenant-isolated user status & password reset")
+        # Agent 1 CANNOT manage Player 2 (owned by Agent 2)
+        s, xt_st = http_req(base, "/v1/agent/users/status", method="POST", token=a1_tok, data={
+            "userId": u2_id, "status": "ACTIVE"
+        })
+        assert s == 403, xt_st
+        s, xt_pw = http_req(base, "/v1/agent/users/reset-password", method="POST", token=a1_tok, data={
+            "userId": u2_id, "newPassword": "CrossTenantReset@1"
+        })
+        assert s == 403, xt_pw
+
+        # Agent 1 CAN disable/enable & reset password for Player 1
+        s, ag_dis = http_req(base, "/v1/agent/users/status", method="POST", token=a1_tok, data={
+            "userId": u1_id, "status": "DISABLED"
+        })
+        assert s == 200 and ag_dis["data"]["status"] == "DISABLED", ag_dis
+        assert http_req(base, "/v1/auth/me", token=u1_tok)[0] == 401
+
+        s, ag_en = http_req(base, "/v1/agent/users/status", method="POST", token=a1_tok, data={
+            "userId": u1_id, "status": "ACTIVE"
+        })
+        assert s == 200 and ag_en["data"]["status"] == "ACTIVE", ag_en
+
+        s, ag_pw = http_req(base, "/v1/agent/users/reset-password", method="POST", token=a1_tok, data={
+            "userId": u1_id, "newPassword": "AgentIssuedPass@1"
+        })
+        assert s == 200 and ag_pw["data"]["mustChangePassword"] is True, ag_pw
+        s, u1_after = http_req(base, "/v1/auth/login", method="POST", data={
+            "loginId": "player1", "password": "AgentIssuedPass@1"
+        })
+        assert s == 200 and u1_after["data"]["user"]["mustChangePassword"] is True, u1_after
+
+        # Verify TENANT_ISOLATION_VIOLATION logged in security_events
+        sec_after = http_req(base, "/v1/admin/security/dashboard", token=admin_tok)[1]["data"]
+        assert any(ev.get("event_type") == "TENANT_ISOLATION_VIOLATION" for ev in sec_after["recentEvents"]), sec_after
+
+        print("18. CORS allowlist & PgConnectionPool dead-socket liveness check")
+        old_cors = os.environ.get("CORS_ALLOWED_ORIGINS")
+        os.environ["CORS_ALLOWED_ORIGINS"] = "https://console.mahakal.example,https://admin.mahakal.example"
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("OPTIONS", "/health", headers={"Origin": "https://admin.mahakal.example"})
+                r = conn.getresponse()
+                assert r.status == 200
+                assert r.getheader("Access-Control-Allow-Origin") == "https://admin.mahakal.example"
+                r.read()
+
+                conn.request("OPTIONS", "/health", headers={"Origin": "https://evil.example"})
+                r = conn.getresponse()
+                assert r.getheader("Access-Control-Allow-Origin") == "https://console.mahakal.example"
+                r.read()
+            finally:
+                conn.close()
+        finally:
+            if old_cors is None:
+                os.environ.pop("CORS_ALLOWED_ORIGINS", None)
+            else:
+                os.environ["CORS_ALLOWED_ORIGINS"] = old_cors
+
+        class _DeadSocket:
+            def __init__(self):
+                self.closed = False
+            def gettimeout(self):
+                return 5.0
+            def settimeout(self, t):
+                pass
+            def sendall(self, data):
+                raise BrokenPipeError("simulated disconnect")
+            def close(self):
+                self.closed = True
+
+        dummy_pool = srv.PgConnectionPool.__new__(srv.PgConnectionPool)
+        dead = _DeadSocket()
+        assert dummy_pool._is_socket_alive(dead) is False and dead.closed is True
+
         print("\n==============================================")
-        print("ALL 13 FULL E2E BACKEND TEST GROUPS PASSED!")
+        print("ALL 18 FULL E2E BACKEND TEST GROUPS PASSED!")
         print("==============================================")
     finally:
         httpd.shutdown()
