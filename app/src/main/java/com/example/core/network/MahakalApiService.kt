@@ -28,6 +28,9 @@ interface MahakalApiService {
     @GET("v1/auth/me")
     suspend fun getProfile(): Response<ServerResponse<UserProfileDto>>
 
+    @POST("v1/auth/refresh")
+    suspend fun refreshToken(@Body request: Map<String, String>): Response<ServerResponse<LoginResponse>>
+
     @POST("v1/auth/logout")
     suspend fun logout(): Response<ServerResponse<Unit>>
 
@@ -51,6 +54,9 @@ interface MahakalApiService {
 
     @GET("v1/admin/reports/reconciliation")
     suspend fun getReconciliationReport(): Response<ServerResponse<Map<String, Any>>>
+
+    @GET("v1/admin/analytics")
+    suspend fun getAdminAnalytics(): Response<ServerResponse<Map<String, Any>>>
 
     @POST("v1/auth/change-password")
     suspend fun changePassword(@Body request: Map<String, Any>): Response<ServerResponse<Map<String, Any>>>
@@ -102,6 +108,9 @@ interface MahakalApiService {
 
     @POST("v1/admin/games/finalize-result")
     suspend fun finalizeGameResult(@Body request: Map<String, Any>): Response<ServerResponse<Map<String, Any>>>
+
+    @POST("v1/admin/games/cancel")
+    suspend fun cancelGame(@Body request: Map<String, Any>): Response<ServerResponse<Map<String, Any>>>
 
     @GET("v1/admin/audit-logs")
     suspend fun getAuditLogs(): Response<ServerResponse<List<Map<String, Any>>>>

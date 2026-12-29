@@ -12,6 +12,8 @@ import com.example.data.local.entity.NotificationEntity
 import com.example.data.local.entity.TransactionEntity
 import com.example.data.local.entity.UserEntity
 import kotlinx.coroutines.flow.Flow
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.UUID
 
 /**
@@ -20,8 +22,8 @@ import java.util.UUID
  * Guarantees:
  * 1. Room/local SQLite is strictly an offline cache, NEVER an authentication authority.
  * 2. Fresh installs start completely unauthenticated without cached privileged sessions or default admin accounts.
- * 3. All logins and profile validations are verified by the production backend against PostgreSQL.
- * 4. Zero hardcoded bypasses or demo account switchers.
+ * 3. All logins, profile validations, transfers, deductions, games, and settlements are verified by the backend.
+ * 4. Server errors are surfaced cleanly rather than swallowed or replaced with fake local state.
  */
 class MahakalRepository(
     private val db: MahakalDatabase,
@@ -35,20 +37,64 @@ class MahakalRepository(
     private val auditDao = db.auditDao()
     private val notifDao = db.notificationDao()
 
+    private fun anyToLong(value: Any?, default: Long = 0L): Long = when (value) {
+        is Number -> value.toLong()
+        is String -> value.trim().toDoubleOrNull()?.toLong() ?: default
+        else -> default
+    }
+
+    private fun anyToDouble(value: Any?, default: Double = 0.0): Double = when (value) {
+        is Number -> value.toDouble()
+        is String -> value.trim().toDoubleOrNull() ?: default
+        else -> default
+    }
+
+    private fun serializeOptions(rawOptions: Any?): String {
+        val list = rawOptions as? List<*> ?: return "[]"
+        val arr = JSONArray()
+        for (entry in list) {
+            val map = entry as? Map<*, *> ?: continue
+            val optionId = (map["option_id"] ?: map["optionId"])?.toString() ?: continue
+            val optionCode = (map["option_code"] ?: map["optionCode"])?.toString() ?: optionId
+            val displayName = (map["display_name"] ?: map["displayName"])?.toString() ?: optionCode
+            val obj = JSONObject()
+            obj.put("option_id", optionId)
+            obj.put("option_code", optionCode)
+            obj.put("display_name", displayName)
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    private fun parseServerError(rawBody: String?, fallback: String): String {
+        if (rawBody.isNullOrBlank()) return fallback
+        return try {
+            val json = JSONObject(rawBody)
+            json.optString("message").takeIf { it.isNotBlank() } ?: fallback
+        } catch (_: Exception) {
+            rawBody.take(200)
+        }
+    }
+
     /**
-     * Seeds initial game catalog if local cache is completely empty.
-     * CRITICAL: NEVER seeds default ADMIN, AGENT, or USER accounts.
+     * Room is strictly cache-only. No default mock users, games, or balances are seeded.
      */
     suspend fun bootstrapInitialData() {
-        // Room is strictly cache-only. No default mock users, games, or balances are seeded.
+        // Intentionally empty: authoritative data comes solely from backend API.
+    }
+
+    fun isPasswordChangeRequired(): Boolean {
+        return sessionManager?.authState?.value is com.example.core.network.AuthState.PasswordChangeRequired
     }
 
     /**
      * Validates current stored server session on app launch.
+     * Attempts refresh token rotation once if access token expired.
      * Returns the server-authenticated UserEntity, or null if no valid session exists.
      */
     suspend fun validateSession(): UserEntity? {
-        val token = secureStorage?.getAccessToken()
+        var token = secureStorage?.getAccessToken()
+        val refreshToken = secureStorage?.getRefreshToken()
         val userId = secureStorage?.getSessionUserId()
         if (token.isNullOrBlank() || userId.isNullOrBlank()) {
             logout()
@@ -57,17 +103,29 @@ class MahakalRepository(
 
         if (apiService != null) {
             try {
-                val resp = apiService.getProfile()
+                var resp = apiService.getProfile()
+                if (resp.code() == 401 && !refreshToken.isNullOrBlank()) {
+                    val refResp = apiService.refreshToken(mapOf("refreshToken" to refreshToken))
+                    if (refResp.isSuccessful) {
+                        val refData = refResp.body()?.data
+                        if (refData != null && refData.accessToken.isNotBlank()) {
+                            val newAccess = refData.accessToken
+                            token = newAccess
+                            val rotatedRefresh = refData.refreshToken.ifBlank { refreshToken }
+                            val uDto = refData.user
+                            sessionManager?.setAuthenticated(uDto, newAccess, rotatedRefresh)
+                            resp = apiService.getProfile()
+                        }
+                    }
+                }
                 if (resp.isSuccessful) {
-                    val body = resp.body()
-                    val userDto = body?.data
+                    val userDto = resp.body()?.data
                     if (userDto != null && userDto.status == "ACTIVE") {
                         var balance = 0L
                         try {
                             val wResp = apiService.getMyWallet()
                             if (wResp.isSuccessful) {
-                                val wData = wResp.body()?.data
-                                balance = (wData?.get("balance") as? Number)?.toLong() ?: 0L
+                                balance = anyToLong(wResp.body()?.data?.get("balance"), 0L)
                             }
                         } catch (_: Exception) {}
 
@@ -81,11 +139,14 @@ class MahakalRepository(
                             status = userDto.status
                         )
                         userDao.insertUser(userEntity)
-                        sessionManager?.setAuthenticated(userDto, token, secureStorage.getRefreshToken() ?: "")
+                        sessionManager?.setAuthenticated(
+                            userDto,
+                            token ?: secureStorage?.getAccessToken().orEmpty(),
+                            secureStorage?.getRefreshToken().orEmpty()
+                        )
                         return userEntity
                     }
                 }
-                // Server rejected or session expired: Clear local cached session
                 logout()
                 return null
             } catch (_: Exception) {
@@ -101,12 +162,11 @@ class MahakalRepository(
      */
     suspend fun authenticate(username: String, pass: String): UserEntity? {
         val trimmedUsername = username.trim()
-        val trimmedPass = pass.trim()
-        if (trimmedUsername.isBlank() || trimmedPass.isBlank()) return null
+        if (trimmedUsername.isBlank() || pass.isBlank()) return null
 
         if (apiService != null) {
             try {
-                val response = apiService.login(LoginRequest(loginId = trimmedUsername, password = trimmedPass))
+                val response = apiService.login(LoginRequest(loginId = trimmedUsername, password = pass))
                 if (response.isSuccessful) {
                     val body = response.body()
                     val data = body?.data
@@ -127,15 +187,14 @@ class MahakalRepository(
                         try {
                             val wResp = apiService.getMyWallet()
                             if (wResp.isSuccessful) {
-                                val wData = wResp.body()?.data
-                                balance = (wData?.get("balance") as? Number)?.toLong() ?: 0L
+                                balance = anyToLong(wResp.body()?.data?.get("balance"), 0L)
                             }
                         } catch (_: Exception) {}
 
                         val userEntity = UserEntity(
                             id = userDto.id,
                             username = userDto.loginId,
-                            passwordHash = "", // Never store plain/hashed passwords in client Room
+                            passwordHash = "",
                             role = userDto.role,
                             fullName = userDto.fullName,
                             balance = balance,
@@ -156,18 +215,33 @@ class MahakalRepository(
                         )
                         return userEntity
                     }
-                } else if (response.code() == 403) {
-                    throw Exception("Account has been suspended or deactivated.")
+                    throw Exception("Login service error: empty authentication payload from server.")
+                } else {
+                    val errMsg = parseServerError(
+                        response.errorBody()?.string(),
+                        when (response.code()) {
+                            401 -> "Invalid ID or password."
+                            403 -> "Account has been suspended or deactivated."
+                            429 -> "Too many failed attempts. Please wait before trying again."
+                            else -> "Login service error (HTTP ${response.code()})."
+                        }
+                    )
+                    if (response.code() == 401) {
+                        return null
+                    }
+                    throw Exception(errMsg)
                 }
-                return null
             } catch (e: Exception) {
-                if (e.message?.contains("suspended", ignoreCase = true) == true) {
+                val msg = e.message.orEmpty()
+                if (msg.contains("suspended", ignoreCase = true) ||
+                    msg.contains("locked", ignoreCase = true) ||
+                    msg.contains("Too many failed", ignoreCase = true) ||
+                    msg.contains("Login service error", ignoreCase = true)
+                ) {
                     throw e
                 }
-                // Preserve a useful diagnostic for the login UI instead of silently
-                // converting every network, TLS, or response-parsing failure to "invalid credentials".
                 throw Exception(
-                    e.message?.takeIf { it.isNotBlank() }
+                    msg.takeIf { it.isNotBlank() }
                         ?.let { "Login service error: $it" }
                         ?: "Login service error: check your internet connection and try again.",
                     e
@@ -192,18 +266,17 @@ class MahakalRepository(
 
     /**
      * Synchronizes authoritative production PostgreSQL state into local Room cache.
-     * Guarantees all role dashboards display live server data with zero fake fallback.
      */
     suspend fun syncServerData(role: String) {
         if (apiService == null) return
         try {
+            val uid = secureStorage?.getSessionUserId().orEmpty()
+
             // 1. Refresh current authenticated user's wallet
             val wResp = apiService.getMyWallet()
             if (wResp.isSuccessful) {
-                val wData = wResp.body()?.data
-                val bal = (wData?.get("balance") as? Number)?.toLong()
-                val uid = secureStorage?.getSessionUserId()
-                if (bal != null && !uid.isNullOrBlank()) {
+                val bal = wResp.body()?.data?.get("balance")?.let { anyToLong(it, 0L) }
+                if (bal != null && uid.isNotBlank()) {
                     val existing = userDao.getUserById(uid)
                     if (existing != null) {
                         userDao.insertUser(existing.copy(balance = bal))
@@ -214,17 +287,16 @@ class MahakalRepository(
             // 2. Role-specific authoritative synchronizations
             when (role) {
                 "ADMIN" -> {
-                    // Sync all agents
                     val aResp = apiService.getAdminAgents()
                     if (aResp.isSuccessful) {
                         val list = aResp.body()?.data ?: emptyList()
                         for (item in list) {
-                            val id = item["id"] as? String ?: continue
-                            val loginId = item["login_id"] as? String ?: ""
-                            val fullName = item["full_name"] as? String ?: loginId
-                            val bal = (item["balance"] as? Number)?.toLong() ?: 0L
-                            val st = item["status"] as? String ?: "ACTIVE"
-                            val cat = (item["created_at"] as? Number)?.toLong() ?: System.currentTimeMillis()
+                            val id = item["id"]?.toString() ?: continue
+                            val loginId = item["login_id"]?.toString() ?: ""
+                            val fullName = item["full_name"]?.toString() ?: loginId
+                            val bal = anyToLong(item["balance"], 0L)
+                            val st = item["status"]?.toString() ?: "ACTIVE"
+                            val cat = anyToLong(item["created_at"], System.currentTimeMillis())
                             userDao.insertUser(
                                 UserEntity(
                                     id = id,
@@ -240,18 +312,17 @@ class MahakalRepository(
                         }
                     }
 
-                    // Sync all users
                     val uResp = apiService.getAdminUsers()
                     if (uResp.isSuccessful) {
                         val list = uResp.body()?.data ?: emptyList()
                         for (item in list) {
-                            val id = item["id"] as? String ?: continue
-                            val loginId = item["login_id"] as? String ?: ""
-                            val fullName = item["full_name"] as? String ?: loginId
-                            val bal = (item["balance"] as? Number)?.toLong() ?: 0L
-                            val parentId = item["parent_id"] as? String
-                            val st = item["status"] as? String ?: "ACTIVE"
-                            val cat = (item["created_at"] as? Number)?.toLong() ?: System.currentTimeMillis()
+                            val id = item["id"]?.toString() ?: continue
+                            val loginId = item["login_id"]?.toString() ?: ""
+                            val fullName = item["full_name"]?.toString() ?: loginId
+                            val bal = anyToLong(item["balance"], 0L)
+                            val parentId = item["parent_id"]?.toString()
+                            val st = item["status"]?.toString() ?: "ACTIVE"
+                            val cat = anyToLong(item["created_at"], System.currentTimeMillis())
                             userDao.insertUser(
                                 UserEntity(
                                     id = id,
@@ -268,50 +339,19 @@ class MahakalRepository(
                         }
                     }
 
-                    // Sync games
-                    val gResp = apiService.getGames()
-                    if (gResp.isSuccessful) {
-                        val list = gResp.body()?.data ?: emptyList()
-                        for (item in list) {
-                            val gid = item["game_id"] as? String ?: continue
-                            val title = item["title"] as? String ?: "Game"
-                            val gType = item["game_type"] as? String ?: "STANDARD"
-                            val minC = (item["min_coins"] as? Number)?.toLong() ?: 10L
-                            val maxC = (item["max_coins"] as? Number)?.toLong() ?: 10000L
-                            val mult = (item["reward_multiplier"] as? Number)?.toDouble() ?: 2.0
-                            val st = item["status"] as? String ?: "OPEN"
-                            val cat = (item["created_at"] as? Number)?.toLong() ?: System.currentTimeMillis()
-                            val dl = (item["entry_deadline"] as? Number)?.toLong() ?: (System.currentTimeMillis() + 3600000L)
-                            val desc = item["description"] as? String ?: ""
-                            gameDao.insertGame(
-                                GameEntity(
-                                    id = gid,
-                                    title = title,
-                                    category = gType,
-                                    minCoins = minC,
-                                    maxCoins = maxC,
-                                    multiplier = mult,
-                                    status = st,
-                                    createdAt = cat,
-                                    closesAt = dl,
-                                    apiLink = desc
-                                )
-                            )
-                        }
-                    }
+                    syncGamesFromServer()
 
-                    // Sync audit logs
                     val audResp = apiService.getAuditLogs()
                     if (audResp.isSuccessful) {
                         val list = audResp.body()?.data ?: emptyList()
                         for (item in list) {
-                            val lid = item["log_id"] as? String ?: UUID.randomUUID().toString()
-                            val actId = item["actor_id"] as? String ?: ""
-                            val actRole = item["actor_role"] as? String ?: "SYSTEM"
-                            val action = item["action"] as? String ?: ""
-                            val targetId = item["target_id"] as? String ?: ""
-                            val details = (item["details"] ?: item["target_type"] ?: "").toString()
-                            val ts = (item["created_at"] as? Number)?.toLong() ?: System.currentTimeMillis()
+                            val lid = (item["id"] ?: item["log_id"])?.toString() ?: continue
+                            val actId = item["actor_id"]?.toString() ?: ""
+                            val actRole = item["actor_role"]?.toString() ?: "SYSTEM"
+                            val action = item["action"]?.toString() ?: ""
+                            val targetId = item["target_id"]?.toString() ?: ""
+                            val details = (item["metadata_json"] ?: item["details"] ?: item["target_type"] ?: "").toString()
+                            val ts = anyToLong(item["created_at"], System.currentTimeMillis())
                             auditDao.insertLog(
                                 AuditLogEntity(
                                     id = lid,
@@ -327,18 +367,16 @@ class MahakalRepository(
                     }
                 }
                 "AGENT" -> {
-                    // Sync agent's subordinated users
                     val uResp = apiService.getAgentUsers()
                     if (uResp.isSuccessful) {
                         val list = uResp.body()?.data ?: emptyList()
-                        val agentId = secureStorage?.getSessionUserId()
                         for (item in list) {
-                            val id = item["id"] as? String ?: continue
-                            val loginId = item["login_id"] as? String ?: ""
-                            val fullName = item["full_name"] as? String ?: loginId
-                            val bal = (item["balance"] as? Number)?.toLong() ?: 0L
-                            val st = item["status"] as? String ?: "ACTIVE"
-                            val cat = (item["created_at"] as? Number)?.toLong() ?: System.currentTimeMillis()
+                            val id = item["id"]?.toString() ?: continue
+                            val loginId = item["login_id"]?.toString() ?: ""
+                            val fullName = item["full_name"]?.toString() ?: loginId
+                            val bal = anyToLong(item["balance"], 0L)
+                            val st = item["status"]?.toString() ?: "ACTIVE"
+                            val cat = anyToLong(item["created_at"], System.currentTimeMillis())
                             userDao.insertUser(
                                 UserEntity(
                                     id = id,
@@ -347,7 +385,7 @@ class MahakalRepository(
                                     role = "USER",
                                     fullName = fullName,
                                     balance = bal,
-                                    agentId = agentId,
+                                    agentId = uid.ifBlank { null },
                                     status = st,
                                     createdAt = cat
                                 )
@@ -356,61 +394,31 @@ class MahakalRepository(
                     }
                 }
                 "USER" -> {
-                    // Sync games
-                    val gResp = apiService.getGames()
-                    if (gResp.isSuccessful) {
-                        val list = gResp.body()?.data ?: emptyList()
-                        for (item in list) {
-                            val gid = item["game_id"] as? String ?: continue
-                            val title = item["title"] as? String ?: "Game"
-                            val gType = item["game_type"] as? String ?: "STANDARD"
-                            val minC = (item["min_coins"] as? Number)?.toLong() ?: 10L
-                            val maxC = (item["max_coins"] as? Number)?.toLong() ?: 10000L
-                            val mult = (item["reward_multiplier"] as? Number)?.toDouble() ?: 2.0
-                            val st = item["status"] as? String ?: "OPEN"
-                            val cat = (item["created_at"] as? Number)?.toLong() ?: System.currentTimeMillis()
-                            val dl = (item["entry_deadline"] as? Number)?.toLong() ?: (System.currentTimeMillis() + 3600000L)
-                            val desc = item["description"] as? String ?: ""
-                            gameDao.insertGame(
-                                GameEntity(
-                                    id = gid,
-                                    title = title,
-                                    category = gType,
-                                    minCoins = minC,
-                                    maxCoins = maxC,
-                                    multiplier = mult,
-                                    status = st,
-                                    createdAt = cat,
-                                    closesAt = dl,
-                                    apiLink = desc
-                                )
-                            )
-                        }
-                    }
+                    syncGamesFromServer()
 
-                    // Sync user's entries
                     val eResp = apiService.getMyGameEntries()
                     if (eResp.isSuccessful) {
                         val list = eResp.body()?.data ?: emptyList()
-                        val uid = secureStorage?.getSessionUserId() ?: ""
                         for (item in list) {
-                            val eid = item["entry_id"] as? String ?: continue
-                            val gid = item["game_id"] as? String ?: ""
-                            val opt = item["selected_option_id"] as? String ?: ""
-                            val amt = (item["virtual_coin_amount"] as? Number)?.toLong() ?: 0L
-                            val st = item["status"] as? String ?: "CONFIRMED"
-                            val rew = (item["reward_amount"] as? Number)?.toLong() ?: 0L
-                            val cat = (item["created_at"] as? Number)?.toLong() ?: System.currentTimeMillis()
+                            val eid = item["entry_id"]?.toString() ?: continue
+                            val gid = item["game_id"]?.toString() ?: ""
+                            val gTitle = item["game_title"]?.toString()?.takeIf { it.isNotBlank() } ?: "Contest ${gid.take(8)}"
+                            val opt = (item["option_code"] ?: item["selected_option_id"])?.toString() ?: ""
+                            val amt = anyToLong(item["virtual_coin_amount"], 0L)
+                            val mult = anyToDouble(item["reward_multiplier"], 2.0)
+                            val st = item["status"]?.toString() ?: "CONFIRMED"
+                            val rew = anyToLong(item["reward_amount"], 0L)
+                            val cat = anyToLong(item["created_at"], System.currentTimeMillis())
                             gameDao.insertEntry(
                                 GameEntryEntity(
                                     id = eid,
                                     gameId = gid,
-                                    gameTitle = "Contest $gid",
+                                    gameTitle = gTitle,
                                     userId = uid,
                                     username = "",
                                     optionSelected = opt,
                                     coinAmount = amt,
-                                    potentialPayout = amt * 2,
+                                    potentialPayout = (amt * mult).toLong(),
                                     status = st,
                                     rewardAmount = rew,
                                     createdAt = cat
@@ -421,29 +429,33 @@ class MahakalRepository(
                 }
             }
 
-            // 3. Transactions for current scope
+            // 3. Transactions for current scope (using owner account IDs for accurate credit/debit attribution)
             val txResp = apiService.getWalletTransactions()
             if (txResp.isSuccessful) {
                 val list = txResp.body()?.data ?: emptyList()
                 for (item in list) {
-                    val tid = item["transaction_id"] as? String ?: continue
-                    val actId = item["actor_id"] as? String ?: ""
-                    val actRole = item["actor_role"] as? String ?: "SYSTEM"
-                    val srcWid = item["source_wallet_id"] as? String ?: ""
-                    val dstWid = item["destination_wallet_id"] as? String ?: ""
-                    val amt = (item["amount"] as? Number)?.toLong() ?: 0L
-                    val tType = item["transaction_type"] as? String ?: "TRANSFER"
-                    val rsn = item["reason"] as? String ?: ""
-                    val ts = (item["timestamp"] as? Number)?.toLong() ?: System.currentTimeMillis()
+                    val tid = item["transaction_id"]?.toString() ?: continue
+                    val actId = item["actor_id"]?.toString() ?: ""
+                    val actRole = item["actor_role"]?.toString() ?: "SYSTEM"
+                    val srcOwnerId = item["source_owner_id"]?.toString()?.takeIf { it.isNotBlank() }
+                        ?: item["source_wallet_id"]?.toString() ?: "SYSTEM"
+                    val dstOwnerId = item["destination_owner_id"]?.toString()?.takeIf { it.isNotBlank() }
+                        ?: item["destination_wallet_id"]?.toString() ?: "SYSTEM"
+                    val srcName = item["source_name"]?.toString()?.takeIf { it.isNotBlank() } ?: srcOwnerId.take(12)
+                    val dstName = item["destination_name"]?.toString()?.takeIf { it.isNotBlank() } ?: dstOwnerId.take(12)
+                    val amt = anyToLong(item["amount"], 0L)
+                    val tType = item["transaction_type"]?.toString() ?: "TRANSFER"
+                    val rsn = item["reason"]?.toString() ?: ""
+                    val ts = anyToLong(item["timestamp"], System.currentTimeMillis())
                     txDao.insertTransaction(
                         TransactionEntity(
                             id = tid,
                             actorId = actId,
                             actorRole = actRole,
-                            sourceUserId = srcWid,
-                            destinationUserId = dstWid,
-                            sourceName = actId,
-                            destinationName = dstWid,
+                            sourceUserId = srcOwnerId,
+                            destinationUserId = dstOwnerId,
+                            sourceName = srcName,
+                            destinationName = dstName,
                             amount = amt,
                             type = tType,
                             description = rsn,
@@ -453,18 +465,17 @@ class MahakalRepository(
                 }
             }
 
-            // 4. Notifications
+            // 4. Notifications (server columns: body, type, status)
             val notifResp = apiService.getNotifications()
             if (notifResp.isSuccessful) {
                 val list = notifResp.body()?.data ?: emptyList()
-                val uid = secureStorage?.getSessionUserId() ?: ""
                 for (item in list) {
-                    val nid = item["notification_id"] as? String ?: continue
-                    val title = item["title"] as? String ?: "Notification"
-                    val msg = item["message"] as? String ?: ""
-                    val nType = item["notification_type"] as? String ?: "INFO"
-                    val isRead = item["status"] == "READ"
-                    val ts = (item["created_at"] as? Number)?.toLong() ?: System.currentTimeMillis()
+                    val nid = item["notification_id"]?.toString() ?: continue
+                    val title = item["title"]?.toString() ?: "Notification"
+                    val msg = (item["body"] ?: item["message"])?.toString() ?: ""
+                    val nType = (item["type"] ?: item["notification_type"])?.toString() ?: "INFO"
+                    val isRead = item["status"]?.toString() == "READ"
+                    val ts = anyToLong(item["created_at"], System.currentTimeMillis())
                     notifDao.insertNotification(
                         NotificationEntity(
                             id = nid,
@@ -479,7 +490,43 @@ class MahakalRepository(
                 }
             }
         } catch (_: Exception) {
-            // Safe network fallback: Continue with cached entities if offline
+            // Safe network fallback: retain cached entities when offline
+        }
+    }
+
+    private suspend fun syncGamesFromServer() {
+        val gResp = apiService?.getGames() ?: return
+        if (!gResp.isSuccessful) return
+        val list = gResp.body()?.data ?: emptyList()
+        for (item in list) {
+            val gid = item["game_id"]?.toString() ?: continue
+            val title = item["title"]?.toString() ?: "Game"
+            val gType = item["game_type"]?.toString() ?: "STANDARD"
+            val minC = anyToLong(item["min_coins"], 10L)
+            val maxC = anyToLong(item["max_coins"], 10000L)
+            val mult = anyToDouble(item["reward_multiplier"], 2.0)
+            val st = item["status"]?.toString() ?: "OPEN"
+            val cat = anyToLong(item["created_at"], System.currentTimeMillis())
+            val dl = anyToLong(item["entry_deadline"], System.currentTimeMillis() + 3600000L)
+            val apiLink = (item["api_link"] ?: "").toString()
+            val winner = (item["winning_option_code"] ?: item["winning_option_id"])?.toString()
+            val optionsJson = serializeOptions(item["options"])
+            gameDao.insertGame(
+                GameEntity(
+                    id = gid,
+                    title = title,
+                    category = gType,
+                    minCoins = minC,
+                    maxCoins = maxC,
+                    multiplier = mult,
+                    status = st,
+                    winningOption = winner,
+                    createdAt = cat,
+                    closesAt = dl,
+                    apiLink = apiLink,
+                    optionsJson = optionsJson
+                )
+            )
         }
     }
 
@@ -488,6 +535,7 @@ class MahakalRepository(
         val target = userDao.getUserById(targetUserId) ?: return Result.failure(Exception("Target user not found"))
         if (target.balance < amount) return Result.failure(Exception("Target balance insufficient for deduction"))
 
+        var serverTxId = "tx_" + UUID.randomUUID().toString().take(10)
         if (apiService != null) {
             try {
                 val idemKey = "deduct_${UUID.randomUUID()}"
@@ -500,9 +548,10 @@ class MahakalRepository(
                     )
                 )
                 if (!resp.isSuccessful) {
-                    val err = resp.errorBody()?.string() ?: "Deduction rejected by server"
+                    val err = parseServerError(resp.errorBody()?.string(), "Deduction rejected by server")
                     return Result.failure(Exception(err))
                 }
+                serverTxId = resp.body()?.data?.get("transactionId")?.toString() ?: serverTxId
             } catch (e: Exception) {
                 return Result.failure(e)
             }
@@ -511,7 +560,7 @@ class MahakalRepository(
         userDao.deductBalance(targetUserId, amount)
         txDao.insertTransaction(
             TransactionEntity(
-                id = "tx_" + UUID.randomUUID().toString().take(10),
+                id = serverTxId,
                 actorId = actor.id,
                 actorRole = actor.role,
                 sourceUserId = targetUserId,
@@ -519,18 +568,8 @@ class MahakalRepository(
                 sourceName = target.fullName,
                 destinationName = "Treasury Reserve",
                 amount = amount,
-                type = "COIN_DEDUCTION",
+                type = "DEDUCTION",
                 description = reason.ifBlank { "Coin deduction from ${target.username}" }
-            )
-        )
-        auditDao.insertLog(
-            AuditLogEntity(
-                id = UUID.randomUUID().toString(),
-                actorId = actor.id,
-                actorRole = actor.role,
-                action = "COIN_DEDUCTION",
-                targetId = targetUserId,
-                details = "Deducted $amount coins from ${target.username} (Reason: $reason)"
             )
         )
         return Result.success(Unit)
@@ -541,9 +580,9 @@ class MahakalRepository(
             try {
                 val resp = apiService.getReconciliationReport()
                 if (resp.isSuccessful) {
-                    val data = resp.body()?.data ?: emptyMap()
-                    return Result.success(data)
+                    return Result.success(resp.body()?.data ?: emptyMap())
                 }
+                return Result.failure(Exception(parseServerError(resp.errorBody()?.string(), "Reconciliation report unavailable")))
             } catch (e: Exception) {
                 return Result.failure(e)
             }
@@ -551,14 +590,29 @@ class MahakalRepository(
         return Result.failure(Exception("Reconciliation report unavailable"))
     }
 
+    suspend fun getAdminAnalytics(): Result<Map<String, Any>> {
+        if (apiService != null) {
+            try {
+                val resp = apiService.getAdminAnalytics()
+                if (resp.isSuccessful) {
+                    return Result.success(resp.body()?.data ?: emptyMap())
+                }
+                return Result.failure(Exception(parseServerError(resp.errorBody()?.string(), "Analytics unavailable")))
+            } catch (e: Exception) {
+                return Result.failure(e)
+            }
+        }
+        return Result.failure(Exception("Analytics unavailable"))
+    }
+
     suspend fun getSecurityDashboard(): Result<Map<String, Any>> {
         if (apiService != null) {
             try {
                 val resp = apiService.getSecurityDashboard()
                 if (resp.isSuccessful) {
-                    val data = resp.body()?.data ?: emptyMap()
-                    return Result.success(data)
+                    return Result.success(resp.body()?.data ?: emptyMap())
                 }
+                return Result.failure(Exception(parseServerError(resp.errorBody()?.string(), "Security dashboard unavailable")))
             } catch (e: Exception) {
                 return Result.failure(e)
             }
@@ -573,9 +627,10 @@ class MahakalRepository(
                     mapOf("currentPassword" to oldPass, "newPassword" to newPass)
                 )
                 if (resp.isSuccessful) {
+                    sessionManager?.clearMustChangePassword()
                     return Result.success(Unit)
                 } else {
-                    val err = resp.errorBody()?.string() ?: "Failed to change password"
+                    val err = parseServerError(resp.errorBody()?.string(), "Failed to change password")
                     return Result.failure(Exception(err))
                 }
             } catch (e: Exception) {
@@ -590,123 +645,149 @@ class MahakalRepository(
     fun getAllUsers(): Flow<List<UserEntity>> = userDao.getAllUsers()
     fun getAllAccounts(): Flow<List<UserEntity>> = userDao.getAllAccounts()
 
-    suspend fun createAgent(username: String, fullName: String, initialCoins: Long): Result<UserEntity> {
-        val existing = userDao.getUserByUsername(username.trim())
+    suspend fun createAgent(
+        username: String,
+        fullName: String,
+        initialCoins: Long,
+        password: String = "",
+        actor: UserEntity? = null
+    ): Result<UserEntity> {
+        val cleanUser = username.trim()
+        val cleanName = fullName.trim().ifBlank { cleanUser }
+        if (cleanUser.isBlank()) return Result.failure(Exception("Agent login ID is required"))
+        val existing = userDao.getUserByUsername(cleanUser)
         if (existing != null) return Result.failure(Exception("Agent username already exists"))
 
+        var serverAgentId = "agent_" + UUID.randomUUID().toString().take(8)
         if (apiService != null) {
+            if (password.length < 8) {
+                return Result.failure(Exception("Agent password must be at least 8 characters"))
+            }
             try {
                 val resp = apiService.createAgent(
                     mapOf(
-                        "loginId" to username.trim(),
-                        "fullName" to fullName.trim(),
-                        "password" to "Agent@${UUID.randomUUID().toString().take(6)}"
+                        "loginId" to cleanUser,
+                        "fullName" to cleanName,
+                        "password" to password
                     )
                 )
                 if (!resp.isSuccessful) {
-                    val err = resp.errorBody()?.string() ?: "Failed to create agent on server"
+                    val err = parseServerError(resp.errorBody()?.string(), "Failed to create agent on server")
                     return Result.failure(Exception(err))
                 }
+                serverAgentId = resp.body()?.data?.get("agentId")?.toString()
+                    ?: return Result.failure(Exception("Server did not return created agentId"))
             } catch (e: Exception) {
                 return Result.failure(e)
             }
         }
 
         val newAgent = UserEntity(
-            id = "agent_" + UUID.randomUUID().toString().take(8),
-            username = username.trim(),
+            id = serverAgentId,
+            username = cleanUser,
             passwordHash = "",
             role = "AGENT",
-            fullName = fullName.trim(),
-            balance = initialCoins,
+            fullName = cleanName,
+            balance = if (apiService == null) initialCoins else 0L,
             status = "ACTIVE"
         )
         userDao.insertUser(newAgent)
 
-        auditDao.insertLog(
-            AuditLogEntity(
-                id = UUID.randomUUID().toString(),
-                actorId = "ADMIN",
-                actorRole = "ADMIN",
-                action = "AGENT_CREATION",
-                targetId = newAgent.id,
-                details = "Created agent ${newAgent.username} with allocation of $initialCoins coins"
-            )
-        )
-        return Result.success(newAgent)
+        if (apiService != null && initialCoins > 0 && actor != null) {
+            val transferRes = transferCoins(actor, serverAgentId, initialCoins, "Initial Agent Allocation")
+            if (transferRes.isFailure) {
+                return Result.failure(
+                    Exception("Agent created, but initial coin transfer failed: ${transferRes.exceptionOrNull()?.message}")
+                )
+            }
+        }
+
+        return Result.success(userDao.getUserById(serverAgentId) ?: newAgent)
     }
 
     suspend fun toggleAgentStatus(agentId: String, newStatus: String): Result<Unit> {
         if (apiService != null) {
             try {
-                apiService.updateAgentStatus(
+                val resp = apiService.updateAgentStatus(
                     mapOf(
+                        "accountId" to agentId,
                         "agentId" to agentId,
                         "status" to newStatus
                     )
                 )
-            } catch (_: Exception) {}
-        }
-        userDao.updateUserStatus(agentId, newStatus)
-        auditDao.insertLog(
-            AuditLogEntity(
-                id = UUID.randomUUID().toString(),
-                actorId = "ADMIN",
-                actorRole = "ADMIN",
-                action = "AGENT_STATUS_CHANGE",
-                targetId = agentId,
-                details = "Updated agent status to $newStatus"
-            )
-        )
-        return Result.success(Unit)
-    }
-
-    suspend fun createUserUnderAgent(agentId: String, username: String, fullName: String, initialCoins: Long): Result<UserEntity> {
-        val existing = userDao.getUserByUsername(username.trim())
-        if (existing != null) return Result.failure(Exception("Username already exists"))
-
-        if (apiService != null) {
-            try {
-                val resp = apiService.createAgentUser(
-                    mapOf(
-                        "loginId" to username.trim(),
-                        "fullName" to fullName.trim(),
-                        "parentId" to agentId,
-                        "password" to "User@${UUID.randomUUID().toString().take(6)}"
-                    )
-                )
                 if (!resp.isSuccessful) {
-                    val err = resp.errorBody()?.string() ?: "Failed to create player on server"
+                    val err = parseServerError(resp.errorBody()?.string(), "Failed to update account status on server")
                     return Result.failure(Exception(err))
                 }
             } catch (e: Exception) {
                 return Result.failure(e)
             }
         }
+        userDao.updateUserStatus(agentId, newStatus)
+        return Result.success(Unit)
+    }
+
+    suspend fun createUserUnderAgent(
+        agentId: String,
+        username: String,
+        fullName: String,
+        initialCoins: Long,
+        password: String = "",
+        actor: UserEntity? = null
+    ): Result<UserEntity> {
+        val cleanUser = username.trim()
+        val cleanName = fullName.trim().ifBlank { cleanUser }
+        if (cleanUser.isBlank()) return Result.failure(Exception("Player login ID is required"))
+        val existing = userDao.getUserByUsername(cleanUser)
+        if (existing != null) return Result.failure(Exception("Username already exists"))
+
+        var serverUserId = "user_" + UUID.randomUUID().toString().take(8)
+        if (apiService != null) {
+            if (password.length < 8) {
+                return Result.failure(Exception("Player password must be at least 8 characters"))
+            }
+            try {
+                val resp = apiService.createAgentUser(
+                    mapOf(
+                        "loginId" to cleanUser,
+                        "fullName" to cleanName,
+                        "parentId" to agentId,
+                        "password" to password
+                    )
+                )
+                if (!resp.isSuccessful) {
+                    val err = parseServerError(resp.errorBody()?.string(), "Failed to create player on server")
+                    return Result.failure(Exception(err))
+                }
+                serverUserId = resp.body()?.data?.get("userId")?.toString()
+                    ?: return Result.failure(Exception("Server did not return created userId"))
+            } catch (e: Exception) {
+                return Result.failure(e)
+            }
+        }
 
         val newUser = UserEntity(
-            id = "user_" + UUID.randomUUID().toString().take(8),
-            username = username.trim(),
+            id = serverUserId,
+            username = cleanUser,
             passwordHash = "",
             role = "USER",
-            fullName = fullName.trim(),
-            balance = initialCoins,
+            fullName = cleanName,
+            balance = if (apiService == null) initialCoins else 0L,
             agentId = agentId,
             status = "ACTIVE"
         )
         userDao.insertUser(newUser)
 
-        auditDao.insertLog(
-            AuditLogEntity(
-                id = UUID.randomUUID().toString(),
-                actorId = agentId,
-                actorRole = "AGENT",
-                action = "USER_REGISTRATION",
-                targetId = newUser.id,
-                details = "Agent onboarded player ${newUser.username} with $initialCoins coins"
-            )
-        )
-        return Result.success(newUser)
+        if (apiService != null && initialCoins > 0 && actor != null) {
+            val transferRes = transferCoins(actor, serverUserId, initialCoins, "Initial Player Allocation")
+            if (transferRes.isFailure) {
+                return Result.failure(
+                    Exception("Player created, but initial coin transfer failed: ${transferRes.exceptionOrNull()?.message}")
+                )
+            }
+        }
+
+        return Result.success(userDao.getUserById(serverUserId) ?: newUser)
     }
 
     suspend fun transferCoins(actor: UserEntity, destinationUserId: String, amount: Long, notes: String): Result<Unit> {
@@ -715,6 +796,7 @@ class MahakalRepository(
         if (sender.balance < amount) return Result.failure(Exception("Insufficient balance"))
         val recipient = userDao.getUserById(destinationUserId) ?: return Result.failure(Exception("Recipient not found"))
 
+        var serverTxId = "tx_" + UUID.randomUUID().toString().take(10)
         if (apiService != null) {
             try {
                 val idemKey = "tx_${UUID.randomUUID()}"
@@ -727,9 +809,10 @@ class MahakalRepository(
                     )
                 )
                 if (!resp.isSuccessful) {
-                    val err = resp.errorBody()?.string() ?: "Transfer rejected by server"
+                    val err = parseServerError(resp.errorBody()?.string(), "Transfer rejected by server")
                     return Result.failure(Exception(err))
                 }
+                serverTxId = resp.body()?.data?.get("transactionId")?.toString() ?: serverTxId
             } catch (e: Exception) {
                 return Result.failure(e)
             }
@@ -738,15 +821,16 @@ class MahakalRepository(
         userDao.deductBalance(sender.id, amount)
         userDao.addBalance(recipient.id, amount)
 
-        val txType = when (actor.role) {
-            "ADMIN" -> "ADMIN_TO_AGENT"
-            "AGENT" -> "AGENT_TO_USER"
+        val txType = when {
+            actor.role == "ADMIN" && recipient.role == "AGENT" -> "ADMIN_TO_AGENT"
+            actor.role == "ADMIN" -> "ADMIN_TO_USER"
+            actor.role == "AGENT" -> "AGENT_TO_USER"
             else -> "USER_TRANSFER"
         }
 
         txDao.insertTransaction(
             TransactionEntity(
-                id = "tx_" + UUID.randomUUID().toString().take(10),
+                id = serverTxId,
                 actorId = sender.id,
                 actorRole = sender.role,
                 sourceUserId = sender.id,
@@ -756,17 +840,6 @@ class MahakalRepository(
                 amount = amount,
                 type = txType,
                 description = notes.ifBlank { "Coin transfer from ${sender.username} to ${recipient.username}" }
-            )
-        )
-
-        auditDao.insertLog(
-            AuditLogEntity(
-                id = UUID.randomUUID().toString(),
-                actorId = sender.id,
-                actorRole = sender.role,
-                action = "COIN_TRANSFER",
-                targetId = recipient.id,
-                details = "Transferred $amount coins from ${sender.username} to ${recipient.username}"
             )
         )
         return Result.success(Unit)
@@ -795,43 +868,54 @@ class MahakalRepository(
         multiplier: Double,
         apiLink: String = ""
     ): Result<GameEntity> {
-        val game = GameEntity(
-            id = "game_" + UUID.randomUUID().toString().take(8),
-            title = title.trim(),
-            category = category,
-            minCoins = minCoins,
-            maxCoins = maxCoins,
-            multiplier = multiplier,
-            status = "OPEN",
-            apiLink = apiLink.trim()
-        )
+        val cleanTitle = title.trim()
+        if (cleanTitle.isBlank()) return Result.failure(Exception("Game title is required"))
+        if (minCoins <= 0 || maxCoins < minCoins) return Result.failure(Exception("Invalid min/max coin limits"))
+        if (multiplier <= 0.0) return Result.failure(Exception("Multiplier must be positive"))
+
+        var serverGameId = "game_" + UUID.randomUUID().toString().take(8)
+        var serverOptionsJson = "[]"
+        var serverStatus = "OPEN"
 
         if (apiService != null) {
             try {
-                apiService.createGame(
+                val resp = apiService.createGame(
                     mapOf(
-                        "title" to title.trim(),
-                        "gameType" to category,
+                        "title" to cleanTitle,
+                        "gameType" to category.trim().ifBlank { "STANDARD" },
                         "minCoins" to minCoins,
                         "maxCoins" to maxCoins,
                         "rewardMultiplier" to multiplier,
-                        "description" to apiLink.trim()
+                        "apiLink" to apiLink.trim(),
+                        "status" to "OPEN"
                     )
                 )
-            } catch (_: Exception) {}
+                if (!resp.isSuccessful) {
+                    val err = parseServerError(resp.errorBody()?.string(), "Failed to create game on server")
+                    return Result.failure(Exception(err))
+                }
+                val data = resp.body()?.data
+                serverGameId = data?.get("gameId")?.toString()
+                    ?: return Result.failure(Exception("Server did not return gameId"))
+                serverStatus = data["status"]?.toString() ?: "OPEN"
+                serverOptionsJson = serializeOptions(data["options"])
+            } catch (e: Exception) {
+                return Result.failure(e)
+            }
         }
 
-        gameDao.insertGame(game)
-        auditDao.insertLog(
-            AuditLogEntity(
-                id = UUID.randomUUID().toString(),
-                actorId = admin.id,
-                actorRole = admin.role,
-                action = "CREATE_GAME",
-                targetId = game.id,
-                details = "Created game ${game.title} with multiplier x$multiplier (API: ${game.apiLink})"
-            )
+        val game = GameEntity(
+            id = serverGameId,
+            title = cleanTitle,
+            category = category.trim().ifBlank { "STANDARD" },
+            minCoins = minCoins,
+            maxCoins = maxCoins,
+            multiplier = multiplier,
+            status = serverStatus,
+            apiLink = apiLink.trim(),
+            optionsJson = serverOptionsJson
         )
+        gameDao.insertGame(game)
         return Result.success(game)
     }
 
@@ -846,6 +930,28 @@ class MahakalRepository(
         apiLink: String
     ): Result<Unit> {
         val existing = gameDao.getGameById(gameId) ?: return Result.failure(Exception("Game not found"))
+        if (apiService != null) {
+            try {
+                val resp = apiService.editGame(
+                    mapOf(
+                        "gameId" to gameId,
+                        "title" to title.trim(),
+                        "gameType" to category,
+                        "minCoins" to minCoins,
+                        "maxCoins" to maxCoins,
+                        "rewardMultiplier" to multiplier,
+                        "apiLink" to apiLink.trim()
+                    )
+                )
+                if (!resp.isSuccessful) {
+                    val err = parseServerError(resp.errorBody()?.string(), "Failed to update game on server")
+                    return Result.failure(Exception(err))
+                }
+            } catch (e: Exception) {
+                return Result.failure(e)
+            }
+        }
+
         val updated = existing.copy(
             title = title.trim(),
             category = category,
@@ -854,83 +960,49 @@ class MahakalRepository(
             multiplier = multiplier,
             apiLink = apiLink.trim()
         )
-
-        if (apiService != null) {
-            try {
-                apiService.editGame(
-                    mapOf(
-                        "gameId" to gameId,
-                        "title" to title.trim(),
-                        "minCoins" to minCoins,
-                        "maxCoins" to maxCoins,
-                        "rewardMultiplier" to multiplier,
-                        "description" to apiLink.trim()
-                    )
-                )
-            } catch (_: Exception) {}
-        }
-
         gameDao.updateGame(updated)
-        auditDao.insertLog(
-            AuditLogEntity(
-                id = UUID.randomUUID().toString(),
-                actorId = admin.id,
-                actorRole = admin.role,
-                action = "EDIT_GAME",
-                targetId = gameId,
-                details = "Updated game $title (Multiplier: ${multiplier}x, API: $apiLink)"
-            )
-        )
         return Result.success(Unit)
     }
 
     suspend fun toggleGameStatus(admin: UserEntity, gameId: String, newStatus: String): Result<Unit> {
         if (apiService != null) {
             try {
-                apiService.updateGameStatus(
+                val resp = apiService.updateGameStatus(
                     mapOf(
                         "gameId" to gameId,
                         "status" to newStatus
                     )
                 )
-            } catch (_: Exception) {}
+                if (!resp.isSuccessful) {
+                    val err = parseServerError(resp.errorBody()?.string(), "Failed to update game status on server")
+                    return Result.failure(Exception(err))
+                }
+            } catch (e: Exception) {
+                return Result.failure(e)
+            }
         }
         gameDao.updateGameStatus(gameId, newStatus)
-        auditDao.insertLog(
-            AuditLogEntity(
-                id = UUID.randomUUID().toString(),
-                actorId = admin.id,
-                actorRole = admin.role,
-                action = "GAME_STATUS_CHANGE",
-                targetId = gameId,
-                details = "Changed game status to $newStatus"
-            )
-        )
         return Result.success(Unit)
     }
 
     suspend fun configureGameApi(admin: UserEntity, gameId: String, apiLink: String): Result<Unit> {
         if (apiService != null) {
             try {
-                apiService.configGameApi(
+                val resp = apiService.configGameApi(
                     mapOf(
                         "gameId" to gameId,
                         "apiLink" to apiLink.trim()
                     )
                 )
-            } catch (_: Exception) {}
+                if (!resp.isSuccessful) {
+                    val err = parseServerError(resp.errorBody()?.string(), "Failed to configure API link on server")
+                    return Result.failure(Exception(err))
+                }
+            } catch (e: Exception) {
+                return Result.failure(e)
+            }
         }
         gameDao.updateGameApiLink(gameId, apiLink.trim())
-        auditDao.insertLog(
-            AuditLogEntity(
-                id = UUID.randomUUID().toString(),
-                actorId = admin.id,
-                actorRole = admin.role,
-                action = "GAME_API_CONFIGURED",
-                targetId = gameId,
-                details = "Configured API link to $apiLink"
-            )
-        )
         return Result.success(Unit)
     }
 
@@ -938,42 +1010,59 @@ class MahakalRepository(
         user: UserEntity,
         gameId: String,
         option: String,
-        coins: Long
+        coins: Long,
+        optionId: String? = null
     ): Result<GameEntryEntity> {
         val game = gameDao.getGameById(gameId) ?: return Result.failure(Exception("Game not found"))
-        if (game.status != "OPEN") return Result.failure(Exception("Game is not open for entries"))
+        if (game.status !in setOf("OPEN", "ACTIVE", "SCHEDULED")) {
+            return Result.failure(Exception("Game is not open for entries"))
+        }
         if (coins < game.minCoins) return Result.failure(Exception("Minimum entry is ${game.minCoins} coins"))
         if (coins > game.maxCoins) return Result.failure(Exception("Maximum entry is ${game.maxCoins} coins"))
 
         val currentUser = userDao.getUserById(user.id) ?: return Result.failure(Exception("User not found"))
         if (currentUser.balance < coins) return Result.failure(Exception("Insufficient coin balance"))
 
-        val potentialPayout = (coins * game.multiplier).toLong()
+        var serverEntryId = "entry_" + UUID.randomUUID().toString().take(10)
+        var potentialPayout = (coins * game.multiplier).toLong()
+        var balanceAfter: Long? = null
 
         if (apiService != null) {
             try {
                 val idemKey = "entry_${UUID.randomUUID()}"
+                val payload = mutableMapOf<String, Any>(
+                    "gameId" to gameId,
+                    "optionCode" to option,
+                    "amount" to coins
+                )
+                if (!optionId.isNullOrBlank()) {
+                    payload["optionId"] = optionId
+                }
                 val resp = apiService.enterGame(
                     idempotencyKey = idemKey,
-                    request = mapOf(
-                        "gameId" to gameId,
-                        "optionCode" to option,
-                        "amount" to coins
-                    )
+                    request = payload
                 )
                 if (!resp.isSuccessful) {
-                    val err = resp.errorBody()?.string() ?: "Game entry rejected by server"
+                    val err = parseServerError(resp.errorBody()?.string(), "Game entry rejected by server")
                     return Result.failure(Exception(err))
                 }
+                val data = resp.body()?.data
+                serverEntryId = data?.get("entryId")?.toString() ?: serverEntryId
+                potentialPayout = data?.get("potentialPayout")?.let { anyToLong(it, potentialPayout) } ?: potentialPayout
+                balanceAfter = data?.get("balanceAfter")?.let { anyToLong(it, currentUser.balance - coins) }
             } catch (e: Exception) {
                 return Result.failure(e)
             }
         }
 
-        userDao.deductBalance(user.id, coins)
+        if (balanceAfter != null) {
+            userDao.insertUser(currentUser.copy(balance = balanceAfter))
+        } else {
+            userDao.deductBalance(user.id, coins)
+        }
 
         val entry = GameEntryEntity(
-            id = "entry_" + UUID.randomUUID().toString().take(10),
+            id = serverEntryId,
             gameId = game.id,
             gameTitle = game.title,
             userId = user.id,
@@ -981,80 +1070,67 @@ class MahakalRepository(
             optionSelected = option,
             coinAmount = coins,
             potentialPayout = potentialPayout,
-            status = "PENDING"
+            status = "CONFIRMED"
         )
         gameDao.insertEntry(entry)
-
-        txDao.insertTransaction(
-            TransactionEntity(
-                id = "tx_" + UUID.randomUUID().toString().take(10),
-                actorId = user.id,
-                actorRole = user.role,
-                sourceUserId = user.id,
-                destinationUserId = "GAME_ESCROW",
-                sourceName = user.fullName,
-                destinationName = "${game.title} Escrow",
-                amount = coins,
-                type = "USER_GAME_ENTRY",
-                description = "Stake for ${game.title} on option [$option]"
-            )
-        )
         return Result.success(entry)
     }
 
     suspend fun finalizeGameResult(admin: UserEntity, gameId: String, winningOption: String): Result<Unit> {
         val game = gameDao.getGameById(gameId) ?: return Result.failure(Exception("Game not found"))
-        val updatedGame = game.copy(status = "COMPLETED", winningOption = winningOption)
-        gameDao.updateGame(updatedGame)
+        val cleanWinner = winningOption.trim()
+        if (cleanWinner.isBlank()) return Result.failure(Exception("Winning option is required"))
 
         if (apiService != null) {
             try {
-                apiService.finalizeGameResult(
+                val resp = apiService.finalizeGameResult(
                     mapOf(
                         "gameId" to gameId,
-                        "winningOptionId" to winningOption
+                        "winningOptionCode" to cleanWinner,
+                        "winningOptionId" to cleanWinner
                     )
                 )
-            } catch (_: Exception) {}
-        }
-
-        val pendingEntries = gameDao.getPendingEntriesForGame(gameId)
-        for (entry in pendingEntries) {
-            val isWinner = entry.optionSelected.equals(winningOption, ignoreCase = true)
-            if (isWinner) {
-                val reward = entry.potentialPayout
-                userDao.addBalance(entry.userId, reward)
-                gameDao.updateEntry(entry.copy(status = "WON", rewardAmount = reward))
-
-                txDao.insertTransaction(
-                    TransactionEntity(
-                        id = "tx_" + UUID.randomUUID().toString().take(10),
-                        actorId = admin.id,
-                        actorRole = "ADMIN",
-                        sourceUserId = "GAME_ESCROW",
-                        destinationUserId = entry.userId,
-                        sourceName = "${game.title} Prize Pool",
-                        destinationName = entry.username,
-                        amount = reward,
-                        type = "USER_GAME_WIN",
-                        description = "Prize payout for winning option [$winningOption] in ${game.title}"
-                    )
-                )
-            } else {
-                gameDao.updateEntry(entry.copy(status = "LOST", rewardAmount = 0))
+                if (!resp.isSuccessful) {
+                    val err = parseServerError(resp.errorBody()?.string(), "Failed to finalize game result on server")
+                    return Result.failure(Exception(err))
+                }
+            } catch (e: Exception) {
+                return Result.failure(e)
             }
         }
 
-        auditDao.insertLog(
-            AuditLogEntity(
-                id = UUID.randomUUID().toString(),
-                actorId = admin.id,
-                actorRole = admin.role,
-                action = "FINALIZE_GAME_RESULT",
-                targetId = gameId,
-                details = "Finalized ${game.title} with winner [$winningOption]"
-            )
-        )
+        gameDao.updateGame(game.copy(status = "COMPLETED", winningOption = cleanWinner))
+        if (apiService == null) {
+            val pendingEntries = gameDao.getPendingEntriesForGame(gameId)
+            for (entry in pendingEntries) {
+                if (entry.optionSelected.equals(cleanWinner, ignoreCase = true)) {
+                    val reward = entry.potentialPayout
+                    userDao.addBalance(entry.userId, reward)
+                    gameDao.updateEntry(entry.copy(status = "WON", rewardAmount = reward))
+                } else {
+                    gameDao.updateEntry(entry.copy(status = "LOST", rewardAmount = 0))
+                }
+            }
+        }
+        return Result.success(Unit)
+    }
+
+    suspend fun cancelGame(admin: UserEntity, gameId: String, reason: String): Result<Unit> {
+        val game = gameDao.getGameById(gameId) ?: return Result.failure(Exception("Game not found"))
+        if (apiService != null) {
+            try {
+                val resp = apiService.cancelGame(
+                    mapOf("gameId" to gameId, "reason" to reason.ifBlank { "Contest cancelled by Administrator" })
+                )
+                if (!resp.isSuccessful) {
+                    val err = parseServerError(resp.errorBody()?.string(), "Failed to cancel game on server")
+                    return Result.failure(Exception(err))
+                }
+            } catch (e: Exception) {
+                return Result.failure(e)
+            }
+        }
+        gameDao.updateGame(game.copy(status = "CANCELLED"))
         return Result.success(Unit)
     }
 
@@ -1065,5 +1141,19 @@ class MahakalRepository(
     fun getAllAuditLogs(): Flow<List<AuditLogEntity>> = auditDao.getAllLogs()
     fun getNotificationsForUser(userId: String): Flow<List<NotificationEntity>> = notifDao.getNotificationsForUser(userId)
     fun getUnreadNotificationCount(userId: String): Flow<Int> = notifDao.getUnreadCount(userId)
-    suspend fun markNotificationRead(id: String) = notifDao.markAsRead(id)
+
+    suspend fun markNotificationRead(id: String): Result<Unit> {
+        if (apiService != null) {
+            try {
+                val resp = apiService.markNotificationRead(mapOf("notificationId" to id))
+                if (!resp.isSuccessful) {
+                    return Result.failure(Exception(parseServerError(resp.errorBody()?.string(), "Failed to mark notification read")))
+                }
+            } catch (e: Exception) {
+                return Result.failure(e)
+            }
+        }
+        notifDao.markAsRead(id)
+        return Result.success(Unit)
+    }
 }

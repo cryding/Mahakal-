@@ -62,8 +62,40 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.viewmodel.MahakalViewModel
+import org.json.JSONArray
 import java.text.NumberFormat
 import java.util.Locale
+
+data class GameOptionChoice(
+    val optionId: String?,
+    val optionCode: String,
+    val displayName: String
+)
+
+fun parseGameOptions(game: GameEntity): List<GameOptionChoice> {
+    if (game.optionsJson.isNotBlank() && game.optionsJson != "[]") {
+        try {
+            val arr = JSONArray(game.optionsJson)
+            val parsed = mutableListOf<GameOptionChoice>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("option_id").takeIf { it.isNotBlank() }
+                val code = obj.optString("option_code").takeIf { it.isNotBlank() } ?: id ?: continue
+                val display = obj.optString("display_name").takeIf { it.isNotBlank() } ?: code
+                parsed.add(GameOptionChoice(id, code, display))
+            }
+            if (parsed.isNotEmpty()) return parsed
+        } catch (_: Exception) {}
+    }
+    val fallback = when (game.category.uppercase()) {
+        "MATKA_SINGLE" -> listOf("0", "1", "2", "3", "4", "5", "6", "7", "8", "9")
+        "LUCKY_DICE" -> listOf("1", "2", "3", "4", "5", "6")
+        "COLOR_WHEEL" -> listOf("RED", "GREEN", "BLUE")
+        "JODI_PAIR" -> listOf("11", "22", "33", "44", "55", "77", "88", "99", "00")
+        else -> listOf("A", "B", "C", "D")
+    }
+    return fallback.map { GameOptionChoice(null, it, it) }
+}
 
 @Composable
 fun GameArenaView(
@@ -72,7 +104,7 @@ fun GameArenaView(
     games: List<GameEntity>
 ) {
     var selectedGame by remember(games) { mutableStateOf(games.firstOrNull()) }
-    var selectedOption by remember { mutableStateOf("") }
+    var selectedChoice by remember(selectedGame?.id) { mutableStateOf<GameOptionChoice?>(null) }
     var coinStake by remember { mutableStateOf("500") }
 
     LazyColumn(
@@ -88,10 +120,25 @@ fun GameArenaView(
                 letterSpacing = 1.sp
             )
             Text(
-                text = "Real-time multiplier predictions with immutable blockchain-grade ledger settlement",
+                text = "Real-time multiplier predictions with authoritative double-entry ledger settlement",
                 color = TextSecondary,
                 fontSize = 12.sp
             )
+        }
+
+        if (games.isEmpty()) {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = DarkSurfaceCard),
+                    shape = RoundedCornerShape(14.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, BorderStroke)
+                ) {
+                    Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                        Text("No open contests available right now. Sync with server or check back soon.", color = TextSecondary, fontSize = 13.sp)
+                    }
+                }
+            }
         }
 
         // Game selector chips
@@ -106,7 +153,7 @@ fun GameArenaView(
                             .border(1.dp, if (isSelected) GoldLight else BorderStroke, RoundedCornerShape(8.dp))
                             .clickable {
                                 selectedGame = game
-                                selectedOption = ""
+                                selectedChoice = null
                             }
                             .padding(horizontal = 14.dp, vertical = 10.dp)
                     ) {
@@ -143,9 +190,9 @@ fun GameArenaView(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(game.title, fontWeight = FontWeight.Black, fontSize = 18.sp, color = Color.White)
-                                Text("Select your winning prediction below", color = TextSecondary, fontSize = 12.sp)
+                                Text("Limits: ${game.minCoins} - ${game.maxCoins} coins", color = TextSecondary, fontSize = 12.sp)
                             }
                             Box(
                                 modifier = Modifier
@@ -159,53 +206,20 @@ fun GameArenaView(
 
                         Spacer(modifier = Modifier.height(16.dp))
 
-                        // Interactive Options selection based on game category
-                        val options = when (game.category) {
-                            "MATKA_SINGLE" -> listOf("0", "1", "2", "3", "4", "5", "6", "7", "8", "9")
-                            "LUCKY_DICE" -> listOf("1", "2", "3", "4", "5", "6")
-                            "COLOR_WHEEL" -> listOf("RED", "GREEN", "BLUE")
-                            "JODI_PAIR" -> listOf("11", "22", "33", "44", "55", "77", "88", "99", "00")
-                            else -> listOf("A", "B", "C", "D")
-                        }
+                        val options = remember(game.id, game.optionsJson, game.category) { parseGameOptions(game) }
 
                         Text("SELECT AN OPTION:", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = GoldLight)
                         Spacer(modifier = Modifier.height(8.dp))
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            options.take(5).forEach { opt ->
-                                val isOptSelected = selectedOption == opt
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(44.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (isOptSelected) SaffronAccent else DarkSurfaceVariant)
-                                        .border(1.dp, if (isOptSelected) GoldPrimary else BorderStroke, RoundedCornerShape(8.dp))
-                                        .clickable { selectedOption = opt }
-                                        .testTag("option_${opt}"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = opt,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isOptSelected) Color.White else TextPrimary,
-                                        fontSize = 14.sp
-                                    )
-                                }
-                            }
-                        }
-
-                        if (options.size > 5) {
-                            Spacer(modifier = Modifier.height(8.dp))
+                        options.chunked(5).forEachIndexed { rowIdx, rowOptions ->
+                            if (rowIdx > 0) Spacer(modifier = Modifier.height(8.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                options.drop(5).take(5).forEach { opt ->
-                                    val isOptSelected = selectedOption == opt
+                                rowOptions.forEach { opt ->
+                                    val isOptSelected = selectedChoice?.optionCode == opt.optionCode &&
+                                        selectedChoice?.optionId == opt.optionId
                                     Box(
                                         modifier = Modifier
                                             .weight(1f)
@@ -213,15 +227,16 @@ fun GameArenaView(
                                             .clip(RoundedCornerShape(8.dp))
                                             .background(if (isOptSelected) SaffronAccent else DarkSurfaceVariant)
                                             .border(1.dp, if (isOptSelected) GoldPrimary else BorderStroke, RoundedCornerShape(8.dp))
-                                            .clickable { selectedOption = opt }
-                                            .testTag("option_${opt}"),
+                                            .clickable { selectedChoice = opt }
+                                            .testTag("option_${opt.optionCode}"),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
-                                            text = opt,
+                                            text = opt.displayName,
                                             fontWeight = FontWeight.Bold,
                                             color = if (isOptSelected) Color.White else TextPrimary,
-                                            fontSize = 14.sp
+                                            fontSize = 13.sp,
+                                            maxLines = 1
                                         )
                                     }
                                 }
@@ -230,7 +245,6 @@ fun GameArenaView(
 
                         Spacer(modifier = Modifier.height(16.dp))
 
-                        // Stake input
                         Text("STAKE AMOUNT (COINS):", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = GoldLight)
                         Spacer(modifier = Modifier.height(6.dp))
 
@@ -254,6 +268,7 @@ fun GameArenaView(
 
                         val stakeLong = coinStake.toLongOrNull() ?: 0L
                         val potentialPayout = (stakeLong * game.multiplier).toLong()
+                        val withinLimits = stakeLong in game.minCoins..game.maxCoins
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -272,11 +287,12 @@ fun GameArenaView(
 
                         Button(
                             onClick = {
-                                if (selectedOption.isNotBlank() && stakeLong > 0) {
-                                    viewModel.placeGameEntry(game.id, selectedOption, stakeLong)
+                                val choice = selectedChoice
+                                if (choice != null && withinLimits && currentUser.balance >= stakeLong) {
+                                    viewModel.placeGameEntry(game.id, choice.optionCode, stakeLong, choice.optionId)
                                 }
                             },
-                            enabled = selectedOption.isNotBlank() && stakeLong >= game.minCoins && currentUser.balance >= stakeLong,
+                            enabled = selectedChoice != null && withinLimits && currentUser.balance >= stakeLong,
                             modifier = Modifier.fillMaxWidth().height(48.dp).testTag("place_entry_button"),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = GoldPrimary,
@@ -289,7 +305,12 @@ fun GameArenaView(
                             Icon(Icons.Default.Casino, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = if (selectedOption.isBlank()) "SELECT PREDICTION TO ENTER" else "CONFIRM & LOCK ENTRY",
+                                text = when {
+                                    selectedChoice == null -> "SELECT PREDICTION TO ENTER"
+                                    !withinLimits -> "STAKE MUST BE ${game.minCoins}-${game.maxCoins}"
+                                    currentUser.balance < stakeLong -> "INSUFFICIENT BALANCE"
+                                    else -> "CONFIRM & LOCK ENTRY"
+                                },
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 14.sp
                             )

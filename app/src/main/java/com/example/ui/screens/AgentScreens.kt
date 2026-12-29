@@ -239,7 +239,8 @@ fun AgentDashboardView(
     if (showOnboardDialog) {
         var username by remember { mutableStateOf("") }
         var fullName by remember { mutableStateOf("") }
-        var initialCoins by remember { mutableStateOf("10000") }
+        var password by remember { mutableStateOf("") }
+        var initialCoins by remember { mutableStateOf("0") }
 
         AlertDialog(
             onDismissRequest = { showOnboardDialog = false },
@@ -247,7 +248,7 @@ fun AgentDashboardView(
             title = { Text("Register Player Under Agent", color = GoldPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("The initial coins will be deducted from your Agent balance.", color = TextSecondary, fontSize = 13.sp)
+                    Text("Optional initial coins are transferred from your Agent balance.", color = TextSecondary, fontSize = 13.sp)
                     OutlinedTextField(
                         value = username,
                         onValueChange = { username = it },
@@ -273,9 +274,23 @@ fun AgentDashboardView(
                         )
                     )
                     OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("Temporary Password (min 8 chars)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("onboard_password_dialog_input"),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = GoldPrimary,
+                            unfocusedBorderColor = BorderStroke,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        )
+                    )
+                    OutlinedTextField(
                         value = initialCoins,
                         onValueChange = { initialCoins = it },
-                        label = { Text("Coins to Credit") },
+                        label = { Text("Initial Coins to Credit") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth().testTag("onboard_coins_input"),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -291,11 +306,12 @@ fun AgentDashboardView(
                 Button(
                     onClick = {
                         val coins = initialCoins.toLongOrNull() ?: 0L
-                        if (username.isNotBlank() && coins > 0) {
-                            viewModel.createUserUnderAgent(username, fullName, coins)
+                        if (username.isNotBlank() && password.length >= 8 && coins >= 0L) {
+                            viewModel.createUserUnderAgent(username, fullName.ifBlank { username }, coins, password)
                             showOnboardDialog = false
                         }
                     },
+                    enabled = username.isNotBlank() && password.length >= 8,
                     colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary, contentColor = Color.Black),
                     modifier = Modifier.testTag("confirm_onboard_button")
                 ) {
@@ -466,6 +482,7 @@ fun AgentDashboardScreen(
     var showTransferDialog by remember { mutableStateOf<UserEntity?>(null) }
     var showDeductDialog by remember { mutableStateOf<UserEntity?>(null) }
     var showUserDetailsDialog by remember { mutableStateOf<UserEntity?>(null) }
+    var showChangePasswordDialog by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -599,7 +616,8 @@ fun AgentDashboardScreen(
                     agent = agent,
                     downlineCount = downlineUsers.size,
                     onLogout = { viewModel.logout() },
-                    onSyncServer = { viewModel.syncFromBackend("AGENT") }
+                    onSyncServer = { viewModel.syncFromBackend("AGENT") },
+                    onChangePassword = { showChangePasswordDialog = true }
                 )
             }
         }
@@ -733,6 +751,14 @@ fun AgentDashboardScreen(
         UserDetailsDialog(
             user = targetUser,
             onDismiss = { showUserDetailsDialog = null }
+        )
+    }
+
+    if (showChangePasswordDialog) {
+        ChangePasswordDialog(
+            title = "Change Agent Password",
+            onDismiss = { showChangePasswordDialog = false },
+            onSubmit = { oldPass, newPass -> viewModel.changePassword(oldPass, newPass) }
         )
     }
 }
@@ -1104,12 +1130,12 @@ fun AgentOnboardUserTab(
 
                     Button(
                         onClick = {
-                            if (username.isNotBlank() && password.isNotBlank() && fullName.isNotBlank()) {
-                                viewModel.createUserUnderAgent(username, fullName, initialCoins.toLongOrNull() ?: 1000L)
+                            if (username.isNotBlank() && password.length >= 8 && fullName.isNotBlank()) {
+                                viewModel.createUserUnderAgent(username, fullName, initialCoins.toLongOrNull() ?: 0L, password)
                                 onUserCreated()
                             }
                         },
-                        enabled = username.isNotBlank() && password.isNotBlank() && fullName.isNotBlank(),
+                        enabled = username.isNotBlank() && password.length >= 8 && fullName.isNotBlank(),
                         colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary, contentColor = Color.Black),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth().height(48.dp).testTag("submit_onboard_user_btn")
@@ -1212,7 +1238,8 @@ fun AgentProfileTab(
     agent: UserEntity,
     downlineCount: Int,
     onLogout: () -> Unit,
-    onSyncServer: () -> Unit
+    onSyncServer: () -> Unit,
+    onChangePassword: () -> Unit = {}
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -1290,6 +1317,15 @@ fun AgentProfileTab(
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
+
+                    Button(
+                        onClick = onChangePassword,
+                        colors = ButtonDefaults.buttonColors(containerColor = DarkBackground, contentColor = GoldLight),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, BorderStroke),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("CHANGE PASSWORD", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
 
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(

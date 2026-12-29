@@ -107,6 +107,7 @@ fun AdminDashboardScreen(
     val transactions by viewModel.allTransactions.collectAsState()
     val auditLogs by viewModel.allAuditLogs.collectAsState()
     val reconciliationReport by viewModel.reconciliationReport.collectAsState()
+    val analyticsReport by viewModel.analyticsReport.collectAsState()
     val securityDashboard by viewModel.securityDashboard.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -274,15 +275,17 @@ fun AdminDashboardScreen(
                     onCreateGame = { showCreateGameDialog = true },
                     onEditGame = { showEditGameDialog = it },
                     onToggleStatus = { game ->
-                        val newSt = if (game.status == "OPEN") "CLOSED" else "OPEN"
+                        val newSt = if (game.status in setOf("OPEN", "ACTIVE", "SCHEDULED")) "CLOSED" else "OPEN"
                         viewModel.toggleGameStatus(game.id, newSt)
                     },
                     onConfigApi = { showConfigApiDialog = it },
-                    onDeclareResult = { showDeclareResultDialog = it }
+                    onDeclareResult = { showDeclareResultDialog = it },
+                    onCancelGame = { game -> viewModel.cancelGame(game.id, "Cancelled by Administrator") }
                 )
                 6 -> AdminGameAnalyticsTab(
                     games = games,
-                    transactions = transactions
+                    transactions = transactions,
+                    analyticsReport = analyticsReport
                 )
                 7 -> AdminAuditLogsTab(
                     logs = auditLogs
@@ -306,7 +309,8 @@ fun AdminDashboardScreen(
     if (showCreateAgentDialog) {
         var agentUsername by remember { mutableStateOf("") }
         var agentFullName by remember { mutableStateOf("") }
-        var initialCoins by remember { mutableStateOf("500000") }
+        var agentPassword by remember { mutableStateOf("") }
+        var initialCoins by remember { mutableStateOf("0") }
 
         AlertDialog(
             onDismissRequest = { showCreateAgentDialog = false },
@@ -319,6 +323,7 @@ fun AdminDashboardScreen(
                         value = agentUsername,
                         onValueChange = { agentUsername = it },
                         label = { Text("Agent Login ID") },
+                        singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("agent_username_input"),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = GoldPrimary,
@@ -331,7 +336,22 @@ fun AdminDashboardScreen(
                         value = agentFullName,
                         onValueChange = { agentFullName = it },
                         label = { Text("Full Name / Region") },
+                        singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("agent_fullname_input"),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = GoldPrimary,
+                            unfocusedBorderColor = BorderStroke,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        )
+                    )
+                    OutlinedTextField(
+                        value = agentPassword,
+                        onValueChange = { agentPassword = it },
+                        label = { Text("Initial Password (min 8 chars)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth().testTag("agent_password_input"),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = GoldPrimary,
                             unfocusedBorderColor = BorderStroke,
@@ -342,7 +362,8 @@ fun AdminDashboardScreen(
                     OutlinedTextField(
                         value = initialCoins,
                         onValueChange = { initialCoins = it },
-                        label = { Text("Initial Coin Allocation") },
+                        label = { Text("Initial Coin Allocation (Optional)") },
+                        singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth().testTag("agent_coins_input"),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -358,11 +379,12 @@ fun AdminDashboardScreen(
                 Button(
                     onClick = {
                         val coins = initialCoins.toLongOrNull() ?: 0L
-                        if (agentUsername.isNotBlank() && coins > 0) {
-                            viewModel.createAgent(agentUsername, agentFullName, coins)
+                        if (agentUsername.isNotBlank() && agentPassword.length >= 8 && coins >= 0L) {
+                            viewModel.createAgent(agentUsername, agentFullName.ifBlank { agentUsername }, coins, agentPassword)
                             showCreateAgentDialog = false
                         }
                     },
+                    enabled = agentUsername.isNotBlank() && agentPassword.length >= 8,
                     colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary, contentColor = Color.Black),
                     modifier = Modifier.testTag("confirm_create_agent_button")
                 ) {
@@ -850,20 +872,50 @@ fun AdminDashboardScreen(
 
     // Declare Result Dialog
     showDeclareResultDialog?.let { game ->
-        var winningOption by remember { mutableStateOf("") }
+        var winningOption by remember(game.id) { mutableStateOf("") }
+        val gameOptions = remember(game.id, game.optionsJson, game.category) { parseGameOptions(game) }
         AlertDialog(
             onDismissRequest = { showDeclareResultDialog = null },
             containerColor = DarkSurfaceCard,
             title = { Text("Declare Result & Pay Winners", color = GoldPrimary, fontWeight = FontWeight.Bold) },
             text = {
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Settling: ${game.title}", color = TextPrimary, fontWeight = FontWeight.SemiBold)
                     Text("Multiplier: ${game.multiplier}x", color = GoldLight, fontSize = 12.sp)
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Text("Tap a contest option or enter code:", color = TextSecondary, fontSize = 11.sp)
+                    gameOptions.chunked(4).forEach { rowOpts ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            rowOpts.forEach { opt ->
+                                val selected = winningOption.equals(opt.optionCode, ignoreCase = true)
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (selected) EmeraldGreen else DarkSurfaceVariant)
+                                        .border(1.dp, if (selected) EmeraldGreen else BorderStroke, RoundedCornerShape(6.dp))
+                                        .clickable { winningOption = opt.optionCode }
+                                        .padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = opt.optionCode,
+                                        color = if (selected) Color.Black else TextPrimary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
                     OutlinedTextField(
                         value = winningOption,
                         onValueChange = { winningOption = it },
-                        label = { Text("Winning Number/Option (e.g. 7 or RED)") },
+                        label = { Text("Winning Option Code") },
+                        singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("winning_option_input"),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = GoldPrimary,
@@ -882,6 +934,7 @@ fun AdminDashboardScreen(
                             showDeclareResultDialog = null
                         }
                     },
+                    enabled = winningOption.isNotBlank(),
                     colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen, contentColor = Color.Black),
                     modifier = Modifier.testTag("confirm_declare_button")
                 ) {
@@ -1058,7 +1111,8 @@ fun AdminGamesList(
     onEditGame: (GameEntity) -> Unit,
     onToggleStatus: (GameEntity) -> Unit,
     onConfigApi: (GameEntity) -> Unit,
-    onDeclareResult: (GameEntity) -> Unit
+    onDeclareResult: (GameEntity) -> Unit,
+    onCancelGame: (GameEntity) -> Unit = {}
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -1090,6 +1144,7 @@ fun AdminGamesList(
         }
 
         items(games) { game ->
+            val isPlayable = game.status in setOf("OPEN", "ACTIVE", "SCHEDULED")
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = DarkSurfaceCard),
@@ -1111,12 +1166,12 @@ fun AdminGamesList(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(4.dp))
-                                .background(if (game.status == "OPEN") EmeraldGreen.copy(alpha = 0.2f) else CrimsonRed.copy(alpha = 0.2f))
+                                .background(if (isPlayable) EmeraldGreen.copy(alpha = 0.2f) else CrimsonRed.copy(alpha = 0.2f))
                                 .padding(horizontal = 6.dp, vertical = 2.dp)
                         ) {
                             Text(
                                 text = game.status,
-                                color = if (game.status == "OPEN") EmeraldGreen else CrimsonRed,
+                                color = if (isPlayable) EmeraldGreen else CrimsonRed,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -1172,14 +1227,14 @@ fun AdminGamesList(
                         Button(
                             onClick = { onToggleStatus(game) },
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (game.status == "OPEN") CrimsonRed.copy(alpha = 0.2f) else EmeraldGreen.copy(alpha = 0.2f),
-                                contentColor = if (game.status == "OPEN") CrimsonRed else EmeraldGreen
+                                containerColor = if (isPlayable) CrimsonRed.copy(alpha = 0.2f) else EmeraldGreen.copy(alpha = 0.2f),
+                                contentColor = if (isPlayable) CrimsonRed else EmeraldGreen
                             ),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, if (game.status == "OPEN") CrimsonRed else EmeraldGreen),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, if (isPlayable) CrimsonRed else EmeraldGreen),
                             shape = RoundedCornerShape(6.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text(if (game.status == "OPEN") "DISABLE" else "ENABLE", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text(if (isPlayable) "DISABLE" else "ENABLE", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
 
                         Button(
@@ -1193,17 +1248,30 @@ fun AdminGamesList(
                         }
                     }
 
-                    if (game.status == "OPEN") {
+                    if (game.status !in setOf("COMPLETED", "SETTLED", "CANCELLED")) {
                         Spacer(modifier = Modifier.height(8.dp))
-                        Button(
-                            onClick = { onDeclareResult(game) },
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(containerColor = SaffronAccent, contentColor = Color.White),
-                            shape = RoundedCornerShape(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("DECLARE RESULT & PAYOUT", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            Button(
+                                onClick = { onDeclareResult(game) },
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColors(containerColor = SaffronAccent, contentColor = Color.White),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("DECLARE RESULT", fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                            }
+                            Button(
+                                onClick = { onCancelGame(game) },
+                                colors = ButtonDefaults.buttonColors(containerColor = CrimsonRed.copy(alpha = 0.18f), contentColor = CrimsonRed),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, CrimsonRed),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text("CANCEL & REFUND", fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                            }
                         }
                     }
                 }
@@ -1541,7 +1609,8 @@ fun AdminUsersList(
 @Composable
 fun AdminGameAnalyticsTab(
     games: List<GameEntity>,
-    transactions: List<com.example.data.local.entity.TransactionEntity>
+    transactions: List<com.example.data.local.entity.TransactionEntity>,
+    analyticsReport: Map<String, Any>? = null
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -1556,38 +1625,64 @@ fun AdminGameAnalyticsTab(
             )
         }
 
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = CrimsonRed.copy(alpha = 0.12f)),
-                border = androidx.compose.foundation.BorderStroke(1.dp, CrimsonRed),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Info, contentDescription = null, tint = CrimsonRed, modifier = Modifier.size(20.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
+        if (analyticsReport != null) {
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MetricCard(
+                        title = "TOTAL GAMES",
+                        value = "${(analyticsReport["totalGames"] as? Number)?.toLong() ?: analyticsReport["totalGames"] ?: games.size}",
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricCard(
+                        title = "OPEN GAMES",
+                        value = "${(analyticsReport["openGames"] as? Number)?.toLong() ?: analyticsReport["openGames"] ?: 0}",
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MetricCard(
+                        title = "TOTAL ENTRIES",
+                        value = "${(analyticsReport["totalEntries"] as? Number)?.toLong() ?: analyticsReport["totalEntries"] ?: 0}",
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricCard(
+                        title = "TOTAL STAKED",
+                        value = "${(analyticsReport["totalStakedCoins"] as? Number)?.toLong() ?: analyticsReport["totalStakedCoins"] ?: 0}",
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MetricCard(
+                        title = "REWARDS PAID",
+                        value = "${(analyticsReport["totalRewardsPaid"] as? Number)?.toLong() ?: analyticsReport["totalRewardsPaid"] ?: 0}",
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricCard(
+                        title = "NET POOL",
+                        value = "${(analyticsReport["netGamePool"] as? Number)?.toLong() ?: analyticsReport["netGamePool"] ?: 0}",
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        } else {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = DarkSurfaceCard),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, BorderStroke),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            text = "Game analytics are not currently available.",
-                            fontWeight = FontWeight.Bold,
-                            color = CrimsonRed,
-                            fontSize = 15.sp
+                            text = "Syncing live analytics from server...",
+                            color = TextSecondary,
+                            fontSize = 13.sp
                         )
                     }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Analytics API is not configured on the production server.",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "The backend does not provide an analytics aggregation endpoint. Zero mock/fake statistics are fabricated. Displaying live server-configured contests below.",
-                        color = TextSecondary,
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp
-                    )
                 }
             }
         }
@@ -1956,13 +2051,13 @@ fun AdminTransactionsTab(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = tx.type,
+                                text = tx.type.replace("_", " "),
                                 fontWeight = FontWeight.Bold,
                                 color = when (tx.type) {
-                                    "MINT" -> GoldPrimary
-                                    "TRANSFER" -> EmeraldGreen
-                                    "DEDUCT" -> CrimsonRed
-                                    "USER_GAME_WIN" -> EmeraldGreen
+                                    "MINT", "TREASURY_MINT" -> GoldPrimary
+                                    "TRANSFER", "ADMIN_TO_AGENT", "ADMIN_TO_USER", "AGENT_TO_USER", "GAME_REFUND" -> EmeraldGreen
+                                    "DEDUCT", "DEDUCTION", "GAME_ENTRY", "USER_GAME_ENTRY" -> CrimsonRed
+                                    "USER_GAME_WIN", "GAME_REWARD" -> EmeraldGreen
                                     else -> Color.White
                                 },
                                 fontSize = 14.sp
@@ -1972,10 +2067,11 @@ fun AdminTransactionsTab(
                                 Text("Note: ${tx.description}", color = TextMuted, fontSize = 11.sp)
                             }
                         }
+                        val isDebit = tx.type in setOf("DEDUCT", "DEDUCTION", "GAME_ENTRY", "USER_GAME_ENTRY")
                         Text(
-                            text = "${if (tx.type == "DEDUCT") "-" else "+"}${NumberFormat.getNumberInstance(Locale.US).format(tx.amount)} COINS",
+                            text = "${if (isDebit) "-" else "+"}${NumberFormat.getNumberInstance(Locale.US).format(tx.amount)} COINS",
                             fontWeight = FontWeight.Bold,
-                            color = if (tx.type == "DEDUCT") CrimsonRed else GoldPrimary,
+                            color = if (isDebit) CrimsonRed else GoldPrimary,
                             fontSize = 14.sp
                         )
                     }
@@ -2001,7 +2097,7 @@ fun AdminAuditLogsTab(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "Authoritative audit trail from GET /v1/audit/logs",
+                text = "Authoritative audit trail from GET /v1/admin/audit-logs",
                 color = TextSecondary,
                 fontSize = 11.sp
             )

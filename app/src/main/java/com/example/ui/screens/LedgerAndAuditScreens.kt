@@ -286,7 +286,18 @@ fun NotificationsView(
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(text = notif.message, color = TextSecondary, fontSize = 13.sp)
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text(text = dateFormat.format(Date(notif.timestamp)), color = TextMuted, fontSize = 10.sp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(text = dateFormat.format(Date(notif.timestamp)), color = TextMuted, fontSize = 10.sp)
+                            if (!notif.isRead) {
+                                androidx.compose.material3.TextButton(onClick = { onMarkRead(notif.id) }) {
+                                    Text("MARK READ", color = GoldPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
                     }
                 }
             }
