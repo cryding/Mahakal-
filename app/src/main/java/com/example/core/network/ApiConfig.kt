@@ -66,6 +66,6 @@ object ApiConfig {
     /**
      * API request timeout in milliseconds per environment.
      */
-    val connectTimeoutMs: Long = 15_000L
-    val readTimeoutMs: Long = 30_000L
+    val connectTimeoutMs: Long = 30_000L
+    val readTimeoutMs: Long = 65_000L
 }

@@ -686,13 +686,15 @@
         ? el("div", { className: "game-grid" }, state.games.map((g) => {
             const playable = ["OPEN", "ACTIVE", "SCHEDULED"].includes(g.status);
             const settled = ["COMPLETED", "SETTLED", "CANCELLED"].includes(g.status);
+            const expired = Boolean(g.is_expired);
             return el("article", { className: "game-card" }, [
               el("div", { className: "game-card-head" }, [
                 el("div", {}, [
                   el("h3", { className: "game-title", textContent: g.title }),
                   el("div", { className: "game-meta", textContent: `${g.game_type} • ${g.reward_multiplier}x • ${fmtNum(g.min_coins)}–${fmtNum(g.max_coins)} coins` }),
+                  g.entry_deadline ? el("div", { className: "game-meta", textContent: `Closes: ${fmtTime(g.entry_deadline)}` }) : null,
                 ]),
-                statusPill(g.status),
+                statusPill(expired ? "EXPIRED" : g.status),
               ]),
               g.winning_option_code ? el("div", { className: "credit", textContent: `Winner: [${g.winning_option_code}]` }) : null,
               g.api_link ? el("div", { className: "game-meta mono", textContent: g.api_link }) : null,
@@ -703,10 +705,11 @@
                   ? el("button", {
                       type: "button",
                       className: "btn btn-ghost btn-sm",
-                      textContent: playable ? "Close" : "Open",
+                      textContent: expired ? "Reopen (+24h)" : playable ? "Close" : "Open",
                       onClick: async () => {
-                        await api("/v1/admin/games/status", { method: "POST", body: { gameId: g.game_id, status: playable ? "CLOSED" : "OPEN" } });
-                        toast(`Game ${playable ? "closed" : "opened"}`);
+                        const targetStatus = expired || !playable ? "OPEN" : "CLOSED";
+                        await api("/v1/admin/games/status", { method: "POST", body: { gameId: g.game_id, status: targetStatus } });
+                        toast(expired ? "Game reopened for 24 hours" : `Game ${targetStatus === "CLOSED" ? "closed" : "opened"}`);
                         await syncAll();
                         renderTab();
                       },
@@ -817,6 +820,40 @@
     if (role === "ADMIN") {
       if (state.tab === "overview") {
         const rec = state.reconciliation || {};
+        area.appendChild(el("div", { className: "toolbar", style: "justify-content:flex-end" }, [
+          el("button", {
+            type: "button",
+            className: "btn btn-primary btn-sm",
+            textContent: "+ Mint Treasury Coins",
+            onClick: () => {
+              const amtInput = el("input", { type: "number", min: "1", max: "10000000", step: "1", value: "100000" });
+              const reasonInput = el("input", { type: "text", value: "Treasury Virtual Coin Replenishment" });
+              openModal({
+                title: "Mint Virtual Coins (Treasury)",
+                confirmText: "Mint Coins",
+                bodyNodes: [
+                  el("div", { className: "game-meta", textContent: "Adds strictly non-monetary virtual coins to the Master Treasury reserve." }),
+                  el("label", { className: "field" }, [el("span", { textContent: "Amount (1 – 10,000,000)" }), amtInput]),
+                  el("label", { className: "field" }, [el("span", { textContent: "Reason / Audit Note" }), reasonInput]),
+                ],
+                onConfirm: async () => {
+                  const amount = Number(amtInput.value);
+                  if (!Number.isInteger(amount) || amount <= 0 || amount > 10000000) {
+                    throw new Error("Enter a whole number between 1 and 10,000,000.");
+                  }
+                  await api("/v1/admin/wallets/mint", {
+                    method: "POST",
+                    headers: { "Idempotency-Key": idemKey("mint") },
+                    body: { amount, reason: reasonInput.value.trim() },
+                  });
+                  toast(`Minted ${fmtNum(amount)} virtual coins into Treasury`);
+                  await syncAll();
+                  renderTab();
+                },
+              });
+            },
+          }),
+        ]));
         area.appendChild(el("div", { className: "kpi-grid" }, [
           kpi("Treasury Reserve", fmtNum(state.wallet), "gold"),
           kpi("Circulating Coins", fmtNum(rec.totalCirculatingCoins)),

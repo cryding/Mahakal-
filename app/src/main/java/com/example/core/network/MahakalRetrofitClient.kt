@@ -128,6 +128,7 @@ object MahakalRetrofitClient {
             .connectTimeout(ApiConfig.connectTimeoutMs, TimeUnit.MILLISECONDS)
             .readTimeout(ApiConfig.readTimeoutMs, TimeUnit.MILLISECONDS)
             .writeTimeout(ApiConfig.readTimeoutMs, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(true)
             .addInterceptor(authInterceptor)
             .authenticator(tokenAuthenticator)
 

@@ -91,7 +91,7 @@ fun parseGameOptions(game: GameEntity): List<GameOptionChoice> {
         "MATKA_SINGLE" -> listOf("0", "1", "2", "3", "4", "5", "6", "7", "8", "9")
         "LUCKY_DICE" -> listOf("1", "2", "3", "4", "5", "6")
         "COLOR_WHEEL" -> listOf("RED", "GREEN", "BLUE")
-        "JODI_PAIR" -> listOf("11", "22", "33", "44", "55", "77", "88", "99", "00")
+        "JODI_PAIR" -> listOf("11", "22", "33", "44", "55", "66", "77", "88", "99", "00")
         else -> listOf("A", "B", "C", "D")
     }
     return fallback.map { GameOptionChoice(null, it, it) }
@@ -269,6 +269,7 @@ fun GameArenaView(
                         val stakeLong = coinStake.toLongOrNull() ?: 0L
                         val potentialPayout = (stakeLong * game.multiplier).toLong()
                         val withinLimits = stakeLong in game.minCoins..game.maxCoins
+                        val isExpired = game.closesAt > 0L && System.currentTimeMillis() > game.closesAt
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -288,11 +289,11 @@ fun GameArenaView(
                         Button(
                             onClick = {
                                 val choice = selectedChoice
-                                if (choice != null && withinLimits && currentUser.balance >= stakeLong) {
+                                if (!isExpired && choice != null && withinLimits && currentUser.balance >= stakeLong) {
                                     viewModel.placeGameEntry(game.id, choice.optionCode, stakeLong, choice.optionId)
                                 }
                             },
-                            enabled = selectedChoice != null && withinLimits && currentUser.balance >= stakeLong,
+                            enabled = !isExpired && selectedChoice != null && withinLimits && currentUser.balance >= stakeLong,
                             modifier = Modifier.fillMaxWidth().height(48.dp).testTag("place_entry_button"),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = GoldPrimary,
@@ -306,6 +307,7 @@ fun GameArenaView(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = when {
+                                    isExpired -> "ENTRY DEADLINE PASSED"
                                     selectedChoice == null -> "SELECT PREDICTION TO ENTER"
                                     !withinLimits -> "STAKE MUST BE ${game.minCoins}-${game.maxCoins}"
                                     currentUser.balance < stakeLong -> "INSUFFICIENT BALANCE"

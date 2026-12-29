@@ -147,7 +147,9 @@ class MahakalRepository(
                         return userEntity
                     }
                 }
-                logout()
+                if (resp.code() == 401 || resp.code() == 403) {
+                    logout()
+                }
                 return null
             } catch (_: Exception) {
                 // Network error or server unreachable: Do NOT authenticate from Room
@@ -536,6 +538,8 @@ class MahakalRepository(
         if (target.balance < amount) return Result.failure(Exception("Target balance insufficient for deduction"))
 
         var serverTxId = "tx_" + UUID.randomUUID().toString().take(10)
+        var returnedToCaller = targetUserId != actor.id
+        var balanceAfterDest: Long? = null
         if (apiService != null) {
             try {
                 val idemKey = "deduct_${UUID.randomUUID()}"
@@ -551,22 +555,35 @@ class MahakalRepository(
                     val err = parseServerError(resp.errorBody()?.string(), "Deduction rejected by server")
                     return Result.failure(Exception(err))
                 }
-                serverTxId = resp.body()?.data?.get("transactionId")?.toString() ?: serverTxId
+                val data = resp.body()?.data
+                serverTxId = data?.get("transactionId")?.toString() ?: serverTxId
+                balanceAfterDest = data?.get("balanceAfterDestination")?.let { anyToLong(it, 0L) }
+                returnedToCaller = balanceAfterDest != null
             } catch (e: Exception) {
                 return Result.failure(e)
             }
         }
 
         userDao.deductBalance(targetUserId, amount)
+        if (returnedToCaller) {
+            if (balanceAfterDest != null) {
+                val actorEntity = userDao.getUserById(actor.id)
+                if (actorEntity != null) {
+                    userDao.insertUser(actorEntity.copy(balance = balanceAfterDest))
+                }
+            } else {
+                userDao.addBalance(actor.id, amount)
+            }
+        }
         txDao.insertTransaction(
             TransactionEntity(
                 id = serverTxId,
                 actorId = actor.id,
                 actorRole = actor.role,
                 sourceUserId = targetUserId,
-                destinationUserId = "CENTRAL_ESCROW",
+                destinationUserId = if (returnedToCaller) actor.id else "CENTRAL_ESCROW",
                 sourceName = target.fullName,
-                destinationName = "Treasury Reserve",
+                destinationName = if (returnedToCaller) actor.fullName else "Treasury Reserve",
                 amount = amount,
                 type = "DEDUCTION",
                 description = reason.ifBlank { "Coin deduction from ${target.username}" }
@@ -846,7 +863,56 @@ class MahakalRepository(
     }
 
     suspend fun mintTreasuryCoins(admin: UserEntity, amount: Long): Result<Unit> {
-        return Result.failure(Exception("Platform coins are authoritative and treasury-backed. Ad-hoc minting is disabled on production backend."))
+        if (admin.role != "ADMIN") return Result.failure(Exception("Only Administrators can mint treasury coins"))
+        if (amount <= 0L || amount > 10_000_000L) {
+            return Result.failure(Exception("Amount must be between 1 and 10,000,000 virtual coins"))
+        }
+        var serverTxId = "mint_" + UUID.randomUUID().toString().take(10)
+        var newBalance: Long? = null
+        if (apiService != null) {
+            try {
+                val idemKey = "mint_${UUID.randomUUID()}"
+                val resp = apiService.mintTreasuryCoins(
+                    idempotencyKey = idemKey,
+                    request = mapOf(
+                        "amount" to amount,
+                        "reason" to "Treasury Virtual Coin Replenishment"
+                    )
+                )
+                if (!resp.isSuccessful) {
+                    val err = parseServerError(resp.errorBody()?.string(), "Treasury mint rejected by server")
+                    return Result.failure(Exception(err))
+                }
+                val data = resp.body()?.data
+                serverTxId = data?.get("transactionId")?.toString() ?: serverTxId
+                newBalance = data?.get("balanceAfterDestination")?.let { anyToLong(it, admin.balance + amount) }
+            } catch (e: Exception) {
+                return Result.failure(e)
+            }
+        }
+        if (newBalance != null) {
+            val adminEntity = userDao.getUserById(admin.id)
+            if (adminEntity != null) {
+                userDao.insertUser(adminEntity.copy(balance = newBalance))
+            }
+        } else {
+            userDao.addBalance(admin.id, amount)
+        }
+        txDao.insertTransaction(
+            TransactionEntity(
+                id = serverTxId,
+                actorId = admin.id,
+                actorRole = admin.role,
+                sourceUserId = "SYSTEM",
+                destinationUserId = admin.id,
+                sourceName = "Treasury Mint",
+                destinationName = admin.fullName,
+                amount = amount,
+                type = "TREASURY_MINT",
+                description = "Treasury Virtual Coin Replenishment"
+            )
+        )
+        return Result.success(Unit)
     }
 
     suspend fun toggleUserStatus(actor: UserEntity, targetUserId: String, newStatus: String): Result<Unit> {
@@ -1016,6 +1082,9 @@ class MahakalRepository(
         val game = gameDao.getGameById(gameId) ?: return Result.failure(Exception("Game not found"))
         if (game.status !in setOf("OPEN", "ACTIVE", "SCHEDULED")) {
             return Result.failure(Exception("Game is not open for entries"))
+        }
+        if (game.closesAt > 0L && System.currentTimeMillis() > game.closesAt) {
+            return Result.failure(Exception("Game entry deadline has passed"))
         }
         if (coins < game.minCoins) return Result.failure(Exception("Minimum entry is ${game.minCoins} coins"))
         if (coins > game.maxCoins) return Result.failure(Exception("Maximum entry is ${game.maxCoins} coins"))

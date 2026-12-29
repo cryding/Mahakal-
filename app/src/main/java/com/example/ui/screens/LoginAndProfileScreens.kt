@@ -135,7 +135,9 @@ fun LoginScreen(viewModel: MahakalViewModel) {
                     leadingIcon = { Icon(Icons.Default.Person, contentDescription = "Username", tint = GoldPrimary) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Text,
+                        keyboardType = KeyboardType.Ascii,
+                        autoCorrectEnabled = false,
+                        capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.None,
                         imeAction = ImeAction.Next
                     ),
                     modifier = Modifier.fillMaxWidth().testTag("username_input"),

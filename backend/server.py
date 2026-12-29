@@ -28,7 +28,7 @@ import threading
 import signal
 import contextlib
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 # Configuration from Environment
 PORT = int(os.environ.get("PORT", os.environ.get("API_PORT", "8080")))
@@ -57,17 +57,19 @@ class PgConnectionPool:
     """Thread-safe connection pool using native PostgreSQL wire protocol over TLS with SASL SCRAM-SHA-256."""
 
     def __init__(self, db_url, pool_size=8):
-        self.db_url = db_url
+        self.db_url = (db_url or "").strip()
         self.pool_size = pool_size
         self._lock = threading.Lock()
         self._pool = []
 
-        m = re.match(r'^(?:postgresql|postgres)://([^:]+):(.*)@([^:/]+)(?::(\d+))?/(.*)$', db_url)
+        m = re.match(r'^(?:postgresql|postgres)://([^:]+):(.*)@([^:/]+)(?::(\d+))?/(.*)$', self.db_url)
         if not m:
             raise ValueError("Invalid DATABASE_URL format")
-        self.user, self.pwd, self.host, port_str, db_part = m.groups()
+        raw_user, raw_pwd, self.host, port_str, db_part = m.groups()
+        self.user = unquote(raw_user)
+        self.pwd = unquote(raw_pwd)
         self.port = int(port_str or 5432)
-        self.dbname = db_part.split('?')[0]
+        self.dbname = unquote(db_part.split('?')[0])
 
     def _get_ca_file(self):
         env_ca = os.environ.get("SUPABASE_CA_CERT") or os.environ.get("PGSSLROOTCERT")
@@ -447,7 +449,7 @@ def default_options_for_game_type(game_type):
             {"optionCode": "BLUE", "displayName": "Blue"},
         ]
     if gt == "JODI_PAIR":
-        return [{"optionCode": code, "displayName": code} for code in ("11", "22", "33", "44", "55", "77", "88", "99", "00")]
+        return [{"optionCode": code, "displayName": code} for code in ("11", "22", "33", "44", "55", "66", "77", "88", "99", "00")]
     return [{"optionCode": code, "displayName": f"Option {code}"} for code in ("A", "B", "C", "D")]
 
 
@@ -467,15 +469,20 @@ def serialize_account(row):
 
 
 def serialize_game(row, options=None):
+    now = int(time.time() * 1000)
+    status = row.get("status")
+    deadline = to_int(row.get("entry_deadline"), 0)
+    is_expired = bool(deadline > 0 and now > deadline and status in OPEN_GAME_ENTRY_STATUSES)
+    is_entry_open = bool(status in OPEN_GAME_ENTRY_STATUSES and (deadline == 0 or now <= deadline))
     return {
         "game_id": row.get("game_id"),
         "game_type": row.get("game_type"),
         "title": row.get("title"),
         "description": row.get("description") or "",
         "api_link": row.get("api_link") or "",
-        "status": row.get("status"),
+        "status": status,
         "start_time": to_int(row.get("start_time"), 0),
-        "entry_deadline": to_int(row.get("entry_deadline"), 0),
+        "entry_deadline": deadline,
         "result_time": to_int(row.get("result_time"), 0),
         "min_coins": to_int(row.get("min_coins"), 10),
         "max_coins": to_int(row.get("max_coins"), 10000),
@@ -485,6 +492,8 @@ def serialize_game(row, options=None):
         "updated_at": to_int(row.get("updated_at"), 0),
         "winning_option_id": row.get("winning_option_id"),
         "winning_option_code": row.get("winning_option_code"),
+        "is_entry_open": is_entry_open,
+        "is_expired": is_expired,
         "options": options if options is not None else [],
     }
 
@@ -1281,7 +1290,7 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
 
                 rows = pg_pool.execute(
                     f"SELECT id, login_id, password_hash, salt, role, status, full_name, must_change_password, failed_login_attempts, locked_until "
-                    f"FROM accounts WHERE login_id = {escape_sql(login_id)};"
+                    f"FROM accounts WHERE LOWER(login_id) = LOWER({escape_sql(login_id)});"
                 )
                 if not rows or not verify_password(password, rows[0]["salt"], rows[0]["password_hash"]):
                     attempts = _record_failed_attempt(rate_key, now)
@@ -1510,7 +1519,7 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                 if len(password) < 8:
                     self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "WEAK_PASSWORD", "message": "Password must be at least 8 characters.", "requestId": req_id})
                     return
-                existing = pg_pool.execute(f"SELECT id FROM accounts WHERE login_id = {escape_sql(login_id)};")
+                existing = pg_pool.execute(f"SELECT id FROM accounts WHERE LOWER(login_id) = LOWER({escape_sql(login_id)});")
                 if existing:
                     self._send_json(409, {"success": False, "statusCode": 409, "errorCode": "LOGIN_ID_COLLISION", "message": f"Login ID '{login_id}' already exists.", "requestId": req_id})
                     return
@@ -1563,7 +1572,7 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                 if len(password) < 8:
                     self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "WEAK_PASSWORD", "message": "Password must be at least 8 characters.", "requestId": req_id})
                     return
-                existing = pg_pool.execute(f"SELECT id FROM accounts WHERE login_id = {escape_sql(login_id)};")
+                existing = pg_pool.execute(f"SELECT id FROM accounts WHERE LOWER(login_id) = LOWER({escape_sql(login_id)});")
                 if existing:
                     self._send_json(409, {"success": False, "statusCode": 409, "errorCode": "LOGIN_ID_COLLISION", "message": f"Login ID '{login_id}' already exists.", "requestId": req_id})
                     return
@@ -1738,7 +1747,7 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                 })
                 return
 
-            # Deduct Coins (Admin or Agent)
+            # Deduct / Recall Coins (Admin or Agent — true double-entry recall to caller wallet unless ADMIN sets burn=true)
             if path in ("/v1/wallets/deduct", "/wallets/deduct"):
                 if user["role"] not in ("ADMIN", "AGENT"):
                     self._send_json(403, {"success": False, "statusCode": 403, "errorCode": "FORBIDDEN", "message": "Unauthorized coin deduction.", "requestId": req_id})
@@ -1746,6 +1755,7 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                 target_acc_id = data.get("targetAccountId")
                 amount = to_int(data.get("amount"))
                 reason = str(data.get("reason") or "Adjustment").strip()
+                burn_requested = bool(data.get("burn")) and user["role"] == "ADMIN"
                 idempotency_key = (self.headers.get("Idempotency-Key") or str(data.get("idempotencyKey") or "")).strip()
 
                 if not target_acc_id or not isinstance(target_acc_id, str):
@@ -1771,7 +1781,9 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                             "idempotencyKey": existing[0]["idempotency_key"],
                             "amount": to_int(existing[0]["amount"], 0),
                             "sourceWalletId": existing[0]["source_wallet_id"],
+                            "destinationWalletId": existing[0].get("destination_wallet_id"),
                             "balanceAfterSource": to_int(existing[0].get("balance_after_source")),
+                            "balanceAfterDestination": to_int(existing[0].get("balance_after_destination")),
                             "status": existing[0]["status"],
                             "createdAt": to_int(existing[0]["created_at"], 0),
                         },
@@ -1779,10 +1791,13 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                     })
                     return
 
+                credit_back = (not burn_requested) and (target_acc_id != user["accountId"])
                 tx_id = str(uuid.uuid4())
                 now = int(time.time() * 1000)
                 new_bal = 0
+                new_dst_bal = None
                 tw_id = None
+                dst_w_id = None
                 target_role = "USER"
 
                 with pg_pool.transaction() as conn:
@@ -1796,28 +1811,64 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                             self._send_json(403, {"success": False, "statusCode": 403, "errorCode": "FORBIDDEN", "message": "Agents can only deduct coins from their own subordinated users.", "requestId": req_id})
                             return
 
-                    target_w = conn.execute(f"SELECT wallet_id, balance FROM wallets WHERE owner_id = {escape_sql(target_acc_id)} FOR UPDATE;")
-                    if not target_w:
-                        self._send_json(404, {"success": False, "statusCode": 404, "errorCode": "WALLET_NOT_FOUND", "message": "Target wallet not found.", "requestId": req_id})
-                        return
+                    if credit_back:
+                        w_info = conn.execute(
+                            f"SELECT wallet_id, owner_id FROM wallets WHERE owner_id IN ({escape_sql(target_acc_id)}, {escape_sql(user['accountId'])});"
+                        )
+                        for w in w_info:
+                            if w["owner_id"] == target_acc_id:
+                                tw_id = w["wallet_id"]
+                            elif w["owner_id"] == user["accountId"]:
+                                dst_w_id = w["wallet_id"]
+                        if not tw_id:
+                            self._send_json(404, {"success": False, "statusCode": 404, "errorCode": "WALLET_NOT_FOUND", "message": "Target wallet not found.", "requestId": req_id})
+                            return
+                        if not dst_w_id:
+                            self._send_json(404, {"success": False, "statusCode": 404, "errorCode": "WALLET_NOT_FOUND", "message": "Caller wallet not found.", "requestId": req_id})
+                            return
+                        ordered_ids = sorted([tw_id, dst_w_id])
+                        locked = conn.execute(
+                            f"SELECT wallet_id, balance FROM wallets WHERE wallet_id IN ({escape_sql(ordered_ids[0])}, {escape_sql(ordered_ids[1])}) ORDER BY wallet_id FOR UPDATE;"
+                        )
+                        w_map = {w["wallet_id"]: to_int(w["balance"], 0) for w in locked}
+                        cur_bal = w_map[tw_id]
+                        if cur_bal < amount:
+                            self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "INSUFFICIENT_BALANCE", "message": "Target balance insufficient for deduction.", "requestId": req_id})
+                            return
+                        dst_bal = w_map[dst_w_id]
+                        new_bal = cur_bal - amount
+                        new_dst_bal = dst_bal + amount
+                        conn.execute(f"UPDATE wallets SET balance = {new_bal}, updated_at = {now} WHERE wallet_id = {escape_sql(tw_id)};")
+                        conn.execute(f"UPDATE wallets SET balance = {new_dst_bal}, updated_at = {now} WHERE wallet_id = {escape_sql(dst_w_id)};")
+                        conn.execute(
+                            f"INSERT INTO wallet_transactions (transaction_id, idempotency_key, timestamp, actor_id, actor_role, "
+                            f"source_wallet_id, destination_wallet_id, amount, balance_before_source, balance_after_source, "
+                            f"balance_before_destination, balance_after_destination, transaction_type, reason, status, created_at) "
+                            f"VALUES ({escape_sql(tx_id)}, {escape_sql(idempotency_key)}, {now}, {escape_sql(user['accountId'])}, "
+                            f"{escape_sql(user['role'])}, {escape_sql(tw_id)}, {escape_sql(dst_w_id)}, {amount}, "
+                            f"{cur_bal}, {new_bal}, {dst_bal}, {new_dst_bal}, 'DEDUCTION', {escape_sql(reason)}, 'COMPLETED', {now});"
+                        )
+                    else:
+                        target_w = conn.execute(f"SELECT wallet_id, balance FROM wallets WHERE owner_id = {escape_sql(target_acc_id)} FOR UPDATE;")
+                        if not target_w:
+                            self._send_json(404, {"success": False, "statusCode": 404, "errorCode": "WALLET_NOT_FOUND", "message": "Target wallet not found.", "requestId": req_id})
+                            return
+                        tw_id = target_w[0]["wallet_id"]
+                        cur_bal = to_int(target_w[0]["balance"], 0)
+                        if cur_bal < amount:
+                            self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "INSUFFICIENT_BALANCE", "message": "Target balance insufficient for deduction.", "requestId": req_id})
+                            return
+                        new_bal = cur_bal - amount
+                        conn.execute(f"UPDATE wallets SET balance = {new_bal}, updated_at = {now} WHERE wallet_id = {escape_sql(tw_id)};")
+                        conn.execute(
+                            f"INSERT INTO wallet_transactions (transaction_id, idempotency_key, timestamp, actor_id, actor_role, "
+                            f"source_wallet_id, amount, balance_before_source, balance_after_source, transaction_type, reason, status, created_at) "
+                            f"VALUES ({escape_sql(tx_id)}, {escape_sql(idempotency_key)}, {now}, {escape_sql(user['accountId'])}, "
+                            f"{escape_sql(user['role'])}, {escape_sql(tw_id)}, {amount}, {cur_bal}, {new_bal}, "
+                            f"'DEDUCTION', {escape_sql(reason)}, 'COMPLETED', {now});"
+                        )
 
-                    tw_id = target_w[0]["wallet_id"]
-                    cur_bal = to_int(target_w[0]["balance"], 0)
-                    if cur_bal < amount:
-                        self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "INSUFFICIENT_BALANCE", "message": "Target balance insufficient for deduction.", "requestId": req_id})
-                        return
-
-                    new_bal = cur_bal - amount
-                    conn.execute(f"UPDATE wallets SET balance = {new_bal}, updated_at = {now} WHERE wallet_id = {escape_sql(tw_id)};")
-                    conn.execute(
-                        f"INSERT INTO wallet_transactions (transaction_id, idempotency_key, timestamp, actor_id, actor_role, "
-                        f"source_wallet_id, amount, balance_before_source, balance_after_source, transaction_type, reason, status, created_at) "
-                        f"VALUES ({escape_sql(tx_id)}, {escape_sql(idempotency_key)}, {now}, {escape_sql(user['accountId'])}, "
-                        f"{escape_sql(user['role'])}, {escape_sql(tw_id)}, {amount}, {cur_bal}, {new_bal}, "
-                        f"'DEDUCTION', {escape_sql(reason)}, 'COMPLETED', {now});"
-                    )
-
-                log_audit(user["accountId"], user["role"], "COIN_DEDUCTION", tx_id, "TRANSACTION", req_id, {"amount": amount, "target": target_acc_id})
+                log_audit(user["accountId"], user["role"], "COIN_DEDUCTION", tx_id, "TRANSACTION", req_id, {"amount": amount, "target": target_acc_id, "returnedToCaller": credit_back})
                 create_notification(target_acc_id, target_role, "WALLET_DEBIT", "Virtual Coins Deducted", f"{amount} virtual coins were deducted from your wallet. ({reason})", "WARNING", "TRANSACTION", tx_id)
 
                 self._send_json(200, {
@@ -1828,7 +1879,9 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                         "idempotencyKey": idempotency_key,
                         "amount": amount,
                         "sourceWalletId": tw_id,
+                        "destinationWalletId": dst_w_id,
                         "balanceAfterSource": new_bal,
+                        "balanceAfterDestination": new_dst_bal,
                         "status": "COMPLETED",
                         "createdAt": now,
                     },
@@ -1956,8 +2009,8 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                 reward_multiplier = to_float(data.get("rewardMultiplier") or data.get("multiplier"), 2.0)
                 now = int(time.time() * 1000)
                 start_time = to_int(data.get("startTime"), now)
-                entry_deadline = to_int(data.get("entryDeadline"), now + 3600 * 1000)
-                result_time = to_int(data.get("resultTime"), now + 7200 * 1000)
+                entry_deadline = to_int(data.get("entryDeadline"), now + 86400 * 1000)
+                result_time = to_int(data.get("resultTime"), now + 90000 * 1000)
                 req_status = str(data.get("status") or "OPEN").upper()
                 if req_status not in ("DRAFT", "SCHEDULED", "OPEN", "ACTIVE"):
                     req_status = "OPEN"
@@ -2069,10 +2122,12 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                 if not game_id:
                     self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "VALIDATION_ERROR", "message": "gameId is required.", "requestId": req_id})
                     return
-                existing = pg_pool.execute(f"SELECT game_id FROM games WHERE game_id = {escape_sql(game_id)};")
+                existing = pg_pool.execute(f"SELECT game_id, min_coins, max_coins FROM games WHERE game_id = {escape_sql(game_id)};")
                 if not existing:
                     self._send_json(404, {"success": False, "statusCode": 404, "errorCode": "GAME_NOT_FOUND", "message": "Game not found.", "requestId": req_id})
                     return
+                eff_min = to_int(existing[0].get("min_coins"), 10)
+                eff_max = to_int(existing[0].get("max_coins"), 10000)
                 now = int(time.time() * 1000)
                 updates = [f"updated_at = {now}"]
                 if data.get("title"):
@@ -2095,13 +2150,18 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                     if mc is None or mc <= 0:
                         self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "VALIDATION_ERROR", "message": "minCoins must be positive.", "requestId": req_id})
                         return
+                    eff_min = mc
                     updates.append(f"min_coins = {mc}")
                 if data.get("maxCoins") is not None:
                     xc = to_int(data["maxCoins"])
                     if xc is None or xc <= 0:
                         self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "VALIDATION_ERROR", "message": "maxCoins must be positive.", "requestId": req_id})
                         return
+                    eff_max = xc
                     updates.append(f"max_coins = {xc}")
+                if eff_min > eff_max:
+                    self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "VALIDATION_ERROR", "message": "minCoins cannot be greater than maxCoins.", "requestId": req_id})
+                    return
                 if data.get("entryDeadline") is not None:
                     dl = to_int(data["entryDeadline"])
                     if dl is not None:
@@ -2122,14 +2182,19 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                 if not game_id or status_val not in VALID_GAME_STATUSES:
                     self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "VALIDATION_ERROR", "message": f"Valid gameId and status required ({', '.join(sorted(VALID_GAME_STATUSES))}).", "requestId": req_id})
                     return
-                existing = pg_pool.execute(f"SELECT game_id FROM games WHERE game_id = {escape_sql(game_id)};")
+                existing = pg_pool.execute(f"SELECT game_id, entry_deadline FROM games WHERE game_id = {escape_sql(game_id)};")
                 if not existing:
                     self._send_json(404, {"success": False, "statusCode": 404, "errorCode": "GAME_NOT_FOUND", "message": "Game not found.", "requestId": req_id})
                     return
                 now = int(time.time() * 1000)
-                pg_pool.execute(f"UPDATE games SET status = {escape_sql(status_val)}, updated_at = {now} WHERE game_id = {escape_sql(game_id)};")
+                cur_deadline = to_int(existing[0].get("entry_deadline"), 0)
+                explicit_deadline = to_int(data.get("entryDeadline"))
+                new_deadline = explicit_deadline if explicit_deadline is not None else cur_deadline
+                if status_val in OPEN_GAME_ENTRY_STATUSES and (new_deadline is None or new_deadline <= now):
+                    new_deadline = now + 86400 * 1000
+                pg_pool.execute(f"UPDATE games SET status = {escape_sql(status_val)}, entry_deadline = {new_deadline}, updated_at = {now} WHERE game_id = {escape_sql(game_id)};")
                 log_audit(user["accountId"], user["role"], f"GAME_STATUS_{status_val}", game_id, "GAME", req_id)
-                self._send_json(200, {"success": True, "statusCode": 200, "data": {"gameId": game_id, "status": status_val}, "requestId": req_id})
+                self._send_json(200, {"success": True, "statusCode": 200, "data": {"gameId": game_id, "status": status_val, "entryDeadline": new_deadline}, "requestId": req_id})
                 return
 
             # Admin: Configure Game API / Link (RBAC: ADMIN only; does not clobber description)
@@ -2476,10 +2541,112 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"success": True, "statusCode": 200, "data": {"accountId": target_id, "mustChangePassword": True}, "requestId": req_id})
                 return
 
+            # Admin: Mint Virtual Coins into Treasury (RBAC: ADMIN only; idempotent, strictly non-monetary)
+            if path in ("/v1/admin/wallets/mint", "/admin/wallets/mint"):
+                if user["role"] != "ADMIN":
+                    log_security_event("UNAUTHORIZED_ACCESS", "MEDIUM", f"Role {user['role']} denied access to {path}", req_id, actor_id=user["accountId"], actor_role=user["role"], ip_address=self._client_ip())
+                    self._send_json(403, {"success": False, "statusCode": 403, "errorCode": "FORBIDDEN", "message": "Only Administrators can mint treasury virtual coins.", "requestId": req_id})
+                    return
+                amount = to_int(data.get("amount"))
+                reason = str(data.get("reason") or "Treasury Virtual Coin Replenishment").strip()
+                idempotency_key = (self.headers.get("Idempotency-Key") or str(data.get("idempotencyKey") or "")).strip()
+                if not idempotency_key:
+                    self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "VALIDATION_ERROR", "message": "Idempotency-Key is required.", "requestId": req_id})
+                    return
+                if amount is None or amount <= 0 or amount > 10_000_000:
+                    self._send_json(422, {"success": False, "statusCode": 422, "errorCode": "INVALID_AMOUNT", "message": "Amount must be between 1 and 10,000,000 virtual coins.", "requestId": req_id})
+                    return
+                existing = pg_pool.execute(f"SELECT * FROM wallet_transactions WHERE idempotency_key = {escape_sql(idempotency_key)};")
+                if existing:
+                    if existing[0]["actor_id"] != user["accountId"]:
+                        self._send_json(409, {"success": False, "statusCode": 409, "errorCode": "IDEMPOTENCY_CONFLICT", "message": "Idempotency key previously used by a different account.", "requestId": req_id})
+                        return
+                    self._send_json(200, {
+                        "success": True,
+                        "statusCode": 200,
+                        "data": {
+                            "transactionId": existing[0]["transaction_id"],
+                            "idempotencyKey": existing[0]["idempotency_key"],
+                            "amount": to_int(existing[0]["amount"], 0),
+                            "destinationWalletId": existing[0].get("destination_wallet_id"),
+                            "balanceAfterDestination": to_int(existing[0].get("balance_after_destination")),
+                            "status": existing[0]["status"],
+                            "createdAt": to_int(existing[0]["created_at"], 0),
+                        },
+                        "requestId": req_id,
+                    })
+                    return
+                tx_id = str(uuid.uuid4())
+                now = int(time.time() * 1000)
+                with pg_pool.transaction() as conn:
+                    aw = conn.execute(f"SELECT wallet_id, balance FROM wallets WHERE owner_id = {escape_sql(user['accountId'])} FOR UPDATE;")
+                    if not aw:
+                        self._send_json(404, {"success": False, "statusCode": 404, "errorCode": "WALLET_NOT_FOUND", "message": "Admin treasury wallet not found.", "requestId": req_id})
+                        return
+                    aw_id = aw[0]["wallet_id"]
+                    cur_bal = to_int(aw[0]["balance"], 0)
+                    new_bal = cur_bal + amount
+                    conn.execute(f"UPDATE wallets SET balance = {new_bal}, updated_at = {now} WHERE wallet_id = {escape_sql(aw_id)};")
+                    conn.execute(
+                        f"INSERT INTO wallet_transactions (transaction_id, idempotency_key, timestamp, actor_id, actor_role, "
+                        f"destination_wallet_id, amount, balance_before_destination, balance_after_destination, "
+                        f"transaction_type, reason, status, created_at) "
+                        f"VALUES ({escape_sql(tx_id)}, {escape_sql(idempotency_key)}, {now}, {escape_sql(user['accountId'])}, "
+                        f"'ADMIN', {escape_sql(aw_id)}, {amount}, {cur_bal}, {new_bal}, 'TREASURY_MINT', "
+                        f"{escape_sql(reason)}, 'COMPLETED', {now});"
+                    )
+                log_audit(user["accountId"], user["role"], "TREASURY_MINT", tx_id, "TRANSACTION", req_id, {"amount": amount, "reason": reason})
+                self._send_json(200, {
+                    "success": True,
+                    "statusCode": 200,
+                    "data": {
+                        "transactionId": tx_id,
+                        "idempotencyKey": idempotency_key,
+                        "amount": amount,
+                        "destinationWalletId": aw_id,
+                        "balanceAfterDestination": new_bal,
+                        "status": "COMPLETED",
+                        "createdAt": now,
+                    },
+                    "requestId": req_id,
+                })
+                return
+
             self._send_json(404, {"success": False, "statusCode": 404, "errorCode": "NOT_FOUND", "message": f"Endpoint {path} not found", "requestId": req_id})
         except Exception as e:
             print(f"[POST ERROR] {path}: {e}")
             self._send_json(500, {"success": False, "statusCode": 500, "errorCode": "INTERNAL_ERROR", "message": "Internal server error.", "requestId": req_id})
+
+
+def _bootstrap_v1_schema_if_empty(pool):
+    """Apply V1__Initial_Schema.sql automatically on a fresh empty PostgreSQL database."""
+    try:
+        res = pool.execute("SELECT to_regclass('public.accounts') AS tbl;")
+        if res and res[0].get("tbl"):
+            return
+    except Exception:
+        return
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    v1_path = os.path.join(base_dir, "migrations", "V1__Initial_Schema.sql")
+    if not os.path.isfile(v1_path):
+        print(f"[SCHEMA WARN] Missing {v1_path}; skipping auto-bootstrap")
+        return
+    print("[SCHEMA] Empty database detected; applying V1__Initial_Schema.sql...")
+    with open(v1_path, "r", encoding="utf-8") as f:
+        sql_text = f.read()
+    lines = [ln for ln in sql_text.splitlines() if not ln.strip().startswith("--")]
+    for raw_stmt in "\n".join(lines).split(";"):
+        stmt = raw_stmt.strip()
+        if not stmt:
+            continue
+        try:
+            pool.execute(stmt + ";")
+        except Exception as e:
+            if "CREATE EXTENSION" in stmt.upper():
+                print(f"[SCHEMA NOTE] Skipping restricted extension statement: {e}")
+            else:
+                raise
+    print("[SCHEMA] V1__Initial_Schema.sql applied successfully.")
 
 
 def ensure_schema_extensions(pool):
@@ -2487,6 +2654,7 @@ def ensure_schema_extensions(pool):
     global _has_api_link_col
     now = int(time.time() * 1000)
     try:
+        _bootstrap_v1_schema_if_empty(pool)
         pool.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
             "version INTEGER PRIMARY KEY, description VARCHAR(255) NOT NULL, applied_at BIGINT NOT NULL);"

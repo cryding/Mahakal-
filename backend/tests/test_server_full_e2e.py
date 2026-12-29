@@ -276,7 +276,7 @@ def run_all():
         s, ded = http_req(base, "/v1/wallets/deduct", method="POST", token=a1_tok, idem_key="a1-u1-ded", data={
             "targetAccountId": u1_id, "amount": 2000, "reason": "Adjustment"
         })
-        assert s == 200 and ded["data"]["balanceAfterSource"] == 8000, ded
+        assert s == 200 and ded["data"]["balanceAfterSource"] == 8000 and ded["data"]["balanceAfterDestination"] == 42000, ded
 
         # Admin also funds Player 2
         s, _ = http_req(base, "/v1/wallets/transfer", method="POST", token=admin_tok, idem_key="adm-u2-1", data={
@@ -403,7 +403,7 @@ def run_all():
 
         s, rec = http_req(base, "/v1/admin/reports/reconciliation", token=admin_tok)
         assert s == 200 and rec["data"]["status"] == "BALANCED_HEALTHY" and rec["data"]["negativeBalanceWallets"] == 0, rec
-        assert rec["data"]["adminBalance"] == 945000 and rec["data"]["agentBalance"] == 40000 and rec["data"]["userBalance"] == 14500, rec
+        assert rec["data"]["adminBalance"] == 945000 and rec["data"]["agentBalance"] == 42000 and rec["data"]["userBalance"] == 14500, rec
 
         s, logs = http_req(base, "/v1/admin/audit-logs", token=admin_tok)
         assert s == 200 and len(logs["data"]) > 5 and all("id" in l and isinstance(l["created_at"], int) for l in logs["data"]), logs
@@ -562,8 +562,55 @@ def run_all():
         dead = _DeadSocket()
         assert dummy_pool._is_socket_alive(dead) is False and dead.closed is True
 
+        print("19. Case-insensitive login, URL-encoded DB URL, treasury mint, game bounds & expired reopen")
+        # URL-encoded DATABASE_URL decoding
+        test_pool = srv.PgConnectionPool("  postgresql://user%40proj:p%40ss%23word%21@db.example.com:6543/my%2Ddb?sslmode=require  ")
+        assert test_pool.user == "user@proj" and test_pool.pwd == "p@ss#word!" and test_pool.dbname == "my-db" and test_pool.port == 6543
+
+        # Case-insensitive login ("Admin" matches "admin") + duplicate collision check
+        s, cap_login = http_req(base, "/v1/auth/login", method="POST", data={
+            "loginId": "Admin", "password": "NewAdminPassword@2026"
+        })
+        assert s == 200 and cap_login["data"]["user"]["loginId"] == "admin", cap_login
+        admin_tok = cap_login["data"]["accessToken"]
+        s, dup_ag = http_req(base, "/v1/admin/agents", method="POST", token=admin_tok, data={
+            "loginId": "AGENT1", "fullName": "Duplicate Case", "password": "StrongPassword@1"
+        })
+        assert s == 409, dup_ag
+
+        # Admin-only idempotent treasury mint
+        s, deny_mint = http_req(base, "/v1/admin/wallets/mint", method="POST", token=a1_tok, idem_key="mint-bad", data={"amount": 5000})
+        assert s == 403, deny_mint
+        s, mint1 = http_req(base, "/v1/admin/wallets/mint", method="POST", token=admin_tok, idem_key="mint-ok-1", data={"amount": 50000, "reason": "Top up"})
+        assert s == 200 and mint1["data"]["balanceAfterDestination"] == 995000, mint1
+        s, mint2 = http_req(base, "/v1/admin/wallets/mint", method="POST", token=admin_tok, idem_key="mint-ok-1", data={"amount": 50000, "reason": "Top up"})
+        assert s == 200 and mint2["data"]["balanceAfterDestination"] == 995000, mint2
+
+        # Game edit min/max cross-validation + JODI_PAIR includes "66" + expired reopen extends deadline
+        s, jg = http_req(base, "/v1/admin/games/create", method="POST", token=admin_tok, data={
+            "title": "Jodi Live", "gameType": "JODI_PAIR", "minCoins": 100, "maxCoins": 1000,
+            "entryDeadline": int(time.time() * 1000) - 60_000,
+        })
+        assert s == 201, jg
+        jgid = jg["data"]["gameId"]
+        assert "66" in {o["option_code"] for o in jg["data"]["options"]}
+        s, bad_edit = http_req(base, "/v1/admin/games/edit", method="POST", token=admin_tok, data={
+            "gameId": jgid, "minCoins": 5000
+        })
+        assert s == 422, bad_edit
+        games_list = http_req(base, "/v1/games", token=admin_tok)[1]["data"]
+        j_row = [x for x in games_list if x["game_id"] == jgid][0]
+        assert j_row["is_expired"] is True and j_row["is_entry_open"] is False, j_row
+        s, reopen = http_req(base, "/v1/admin/games/status", method="POST", token=admin_tok, data={
+            "gameId": jgid, "status": "OPEN"
+        })
+        assert s == 200 and reopen["data"]["entryDeadline"] > int(time.time() * 1000), reopen
+        games_list2 = http_req(base, "/v1/games", token=admin_tok)[1]["data"]
+        j_row2 = [x for x in games_list2 if x["game_id"] == jgid][0]
+        assert j_row2["is_expired"] is False and j_row2["is_entry_open"] is True, j_row2
+
         print("\n==============================================")
-        print("ALL 18 FULL E2E BACKEND TEST GROUPS PASSED!")
+        print("ALL 19 FULL E2E BACKEND TEST GROUPS PASSED!")
         print("==============================================")
     finally:
         httpd.shutdown()

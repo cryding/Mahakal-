@@ -134,6 +134,12 @@ interface MahakalApiService {
     @GET("v1/notifications")
     suspend fun getNotifications(): Response<ServerResponse<List<Map<String, Any>>>>
 
+    @POST("v1/admin/wallets/mint")
+    suspend fun mintTreasuryCoins(
+        @Header("Idempotency-Key") idempotencyKey: String,
+        @Body request: Map<String, Any>
+    ): Response<ServerResponse<Map<String, Any>>>
+
     @POST("v1/notifications/mark-read")
     suspend fun markNotificationRead(@Body request: Map<String, Any>): Response<ServerResponse<Map<String, Any>>>
 }
