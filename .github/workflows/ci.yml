@@ -37,16 +37,6 @@ jobs:
           distribution: 'temurin'
           cache: 'gradle'
 
-      - name: Cache Gradle Dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'gradle/libs.versions.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-
-
       - name: Verify Secret Leak Prevention
         run: |
           echo "Scanning codebase for unauthorized hardcoded secrets..."
@@ -58,6 +48,40 @@ jobs:
         run: |
           cp .env.example .env
           echo "Injected placeholder .env for clean build verification."
+
+  # ============================================================================
+  # Stage 1b: Backend API, TLS & Web Console Verification
+  # ============================================================================
+  backend-and-web-tests:
+    name: Backend & Web Console Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout Codebase
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run Backend Full E2E Suite
+        run: python3 backend/tests/test_server_full_e2e.py
+
+      - name: Run Backend TLS Verification Audit
+        run: PYTHONPATH=. python3 backend/tests/test_tls_verification.py
+
+      - name: Run Migration SQL Sanity Check
+        run: python3 test_migration_plan.py
+
+      - name: Check Web Control Console JS Syntax
+        run: node --check backend/static/app.js
 
   # ============================================================================
   # Stage 2: Unit, Migration & Integration Testing
