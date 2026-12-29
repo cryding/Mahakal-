@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ExitToApp
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.ReceiptLong
@@ -251,7 +252,11 @@ fun UserDashboardScreen(
     val activeGames by viewModel.activeGames.collectAsState()
     val userEntries by viewModel.userEntries.collectAsState()
     val transactions by viewModel.userTransactions.collectAsState()
+    val notifications by viewModel.userNotifications.collectAsState()
+    val unreadCount = notifications.count { !it.isRead }
     var selectedTab by remember { mutableIntStateOf(0) }
+    var showNotificationsDialog by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    var showChangePasswordDialog by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
 
     BackHandler(enabled = selectedTab != 0) {
         selectedTab = 0
@@ -296,6 +301,22 @@ fun UserDashboardScreen(
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.material3.BadgedBox(
+                        badge = {
+                            if (unreadCount > 0) {
+                                androidx.compose.material3.Badge(containerColor = CrimsonRed, contentColor = Color.White) {
+                                    Text("$unreadCount")
+                                }
+                            }
+                        }
+                    ) {
+                        IconButton(
+                            onClick = { showNotificationsDialog = true },
+                            modifier = Modifier.testTag("user_notifications_button")
+                        ) {
+                            Icon(Icons.Default.Notifications, contentDescription = "Notifications", tint = GoldPrimary)
+                        }
+                    }
                     IconButton(
                         onClick = { viewModel.syncFromBackend("USER") },
                         modifier = Modifier.testTag("user_sync_button")
@@ -426,10 +447,40 @@ fun UserDashboardScreen(
                     user = user,
                     entriesCount = userEntries.size,
                     onLogout = { viewModel.logout() },
-                    onSyncServer = { viewModel.syncFromBackend("USER") }
+                    onSyncServer = { viewModel.syncFromBackend("USER") },
+                    onChangePassword = { showChangePasswordDialog = true }
                 )
             }
         }
+    }
+
+    if (showNotificationsDialog) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showNotificationsDialog = false },
+            containerColor = DarkSurfaceCard,
+            title = { Text("Notifications ($unreadCount unread)", color = GoldPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Box(modifier = Modifier.fillMaxWidth().height(280.dp)) {
+                    NotificationsView(
+                        notifications = notifications,
+                        onMarkRead = { viewModel.markNotificationRead(it) }
+                    )
+                }
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = { showNotificationsDialog = false }) {
+                    Text("CLOSE", color = GoldPrimary, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    if (showChangePasswordDialog) {
+        ChangePasswordDialog(
+            title = "Change Player Password",
+            onDismiss = { showChangePasswordDialog = false },
+            onSubmit = { oldPass, newPass -> viewModel.changePassword(oldPass, newPass) }
+        )
     }
 }
 
@@ -529,7 +580,8 @@ fun UserProfileTab(
     user: UserEntity,
     entriesCount: Int,
     onLogout: () -> Unit,
-    onSyncServer: () -> Unit
+    onSyncServer: () -> Unit,
+    onChangePassword: () -> Unit = {}
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -607,6 +659,15 @@ fun UserProfileTab(
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
+
+                    Button(
+                        onClick = onChangePassword,
+                        colors = ButtonDefaults.buttonColors(containerColor = DarkBackground, contentColor = GoldLight),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, BorderStroke),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("CHANGE PASSWORD", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
 
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(

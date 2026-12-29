@@ -27,6 +27,9 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
     private val _currentUser = MutableStateFlow<UserEntity?>(null)
     val currentUser: StateFlow<UserEntity?> = _currentUser.asStateFlow()
 
+    private val _mustChangePassword = MutableStateFlow(false)
+    val mustChangePassword: StateFlow<Boolean> = _mustChangePassword.asStateFlow()
+
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
@@ -42,24 +45,27 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
     private val _reconciliationReport = MutableStateFlow<Map<String, Any>?>(null)
     val reconciliationReport: StateFlow<Map<String, Any>?> = _reconciliationReport.asStateFlow()
 
+    private val _analyticsReport = MutableStateFlow<Map<String, Any>?>(null)
+    val analyticsReport: StateFlow<Map<String, Any>?> = _analyticsReport.asStateFlow()
+
     private val _securityDashboard = MutableStateFlow<Map<String, Any>?>(null)
     val securityDashboard: StateFlow<Map<String, Any>?> = _securityDashboard.asStateFlow()
 
     init {
         viewModelScope.launch {
             repository.bootstrapInitialData()
-            // Validate server session strictly on launch.
-            // On a fresh install with no session or token, _currentUser remains null, ensuring LoginScreen is shown.
             _isLoading.value = true
             try {
                 val sessionUser = repository.validateSession()
                 _currentUser.value = sessionUser
+                _mustChangePassword.value = sessionUser != null && repository.isPasswordChangeRequired()
                 if (sessionUser != null) {
                     refreshCurrentUser()
                     syncFromBackend(sessionUser.role)
                 }
             } catch (_: Exception) {
                 _currentUser.value = null
+                _mustChangePassword.value = false
             } finally {
                 _isLoading.value = false
             }
@@ -79,6 +85,10 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
                 if (repRes.isSuccess) {
                     _reconciliationReport.value = repRes.getOrNull()
                 }
+                val analyticsRes = repository.getAdminAnalytics()
+                if (analyticsRes.isSuccess) {
+                    _analyticsReport.value = analyticsRes.getOrNull()
+                }
                 val secRes = repository.getSecurityDashboard()
                 if (secRes.isSuccess) {
                     _securityDashboard.value = secRes.getOrNull()
@@ -90,8 +100,7 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
 
     fun login(username: String, pass: String) {
         val trimmedUser = username.trim()
-        val trimmedPass = pass.trim()
-        if (trimmedUser.isBlank() || trimmedPass.isBlank()) {
+        if (trimmedUser.isBlank() || pass.isBlank()) {
             viewModelScope.launch {
                 _snackbarMessage.emit("Username and password are required")
             }
@@ -105,16 +114,18 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
                 val user = repository.authenticate(trimmedUser, pass)
                 if (user != null) {
                     _currentUser.value = user
+                    _mustChangePassword.value = repository.isPasswordChangeRequired()
                     _activeTab.value = "HOME"
                     _snackbarMessage.emit("Welcome, ${user.fullName}")
                     refreshCurrentUser()
                     syncFromBackend(user.role)
                 } else {
-                    _loginError.value = "Login failed. Check your ID/password, or try again later if the server is unavailable."
+                    _loginError.value = "Invalid ID or password."
                     _snackbarMessage.emit(_loginError.value!!)
                 }
             } catch (e: Exception) {
-                val message = e.message?.takeIf { it.isNotBlank() } ?: "Could not reach the login service. Check your internet connection and try again."
+                val message = e.message?.takeIf { it.isNotBlank() }
+                    ?: "Could not reach the login service. Check your internet connection and try again."
                 _loginError.value = message
                 _snackbarMessage.emit(message)
             } finally {
@@ -127,14 +138,15 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
         viewModelScope.launch {
             repository.logout()
             _currentUser.value = null
+            _mustChangePassword.value = false
             _activeTab.value = "HOME"
             _reconciliationReport.value = null
+            _analyticsReport.value = null
             _securityDashboard.value = null
             _snackbarMessage.emit("Logged out securely")
         }
     }
 
-    // Refresh current user data (balance updates)
     fun refreshCurrentUser() {
         val user = _currentUser.value ?: return
         viewModelScope.launch {
@@ -213,14 +225,14 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // Admin / Agent Actions
-    fun createAgent(username: String, fullName: String, initialCoins: Long) {
+    fun createAgent(username: String, fullName: String, initialCoins: Long, password: String = "") {
         val admin = _currentUser.value ?: return
         if (admin.role != "ADMIN") return
         viewModelScope.launch {
-            val res = repository.createAgent(username, fullName, initialCoins)
+            val res = repository.createAgent(username, fullName, initialCoins, password, actor = admin)
             if (res.isSuccess) {
                 _snackbarMessage.emit("Agent $fullName appointed with $initialCoins coins")
-                refreshCurrentUser()
+                syncFromBackend("ADMIN")
             } else {
                 _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to create agent")
             }
@@ -235,21 +247,21 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
             val res = repository.toggleAgentStatus(agent.id, newStatus)
             if (res.isSuccess) {
                 _snackbarMessage.emit("Agent status updated to $newStatus")
-                refreshCurrentUser()
+                syncFromBackend("ADMIN")
             } else {
                 _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to update agent status")
             }
         }
     }
 
-    fun createUserUnderAgent(username: String, fullName: String, initialCoins: Long) {
+    fun createUserUnderAgent(username: String, fullName: String, initialCoins: Long, password: String = "") {
         val agent = _currentUser.value ?: return
         if (agent.role != "AGENT") return
         viewModelScope.launch {
-            val res = repository.createUserUnderAgent(agent.id, username, fullName, initialCoins)
+            val res = repository.createUserUnderAgent(agent.id, username, fullName, initialCoins, password, actor = agent)
             if (res.isSuccess) {
                 _snackbarMessage.emit("Player $fullName onboarded successfully")
-                refreshCurrentUser()
+                syncFromBackend("AGENT")
             } else {
                 _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to onboard player")
             }
@@ -268,7 +280,7 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
             val res = repository.transferCoins(actor, recipientId, amount, notes)
             if (res.isSuccess) {
                 _snackbarMessage.emit("Successfully transferred $amount coins")
-                refreshCurrentUser()
+                syncFromBackend(actor.role)
             } else {
                 _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Transfer failed")
             }
@@ -287,7 +299,7 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
             val res = repository.deductCoins(actor, targetUserId, amount, reason)
             if (res.isSuccess) {
                 _snackbarMessage.emit("Successfully deducted $amount coins")
-                refreshCurrentUser()
+                syncFromBackend(actor.role)
             } else {
                 _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Deduction failed")
             }
@@ -298,6 +310,7 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
         viewModelScope.launch {
             val res = repository.changePassword(oldPass, newPass)
             if (res.isSuccess) {
+                _mustChangePassword.value = false
                 _snackbarMessage.emit("Password changed successfully")
             } else {
                 _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to change password")
@@ -313,6 +326,8 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
             if (res.isSuccess) {
                 _snackbarMessage.emit("Minted $amount coins into platform treasury")
                 refreshCurrentUser()
+            } else {
+                _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Minting is disabled on production backend")
             }
         }
     }
@@ -324,6 +339,9 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
             val res = repository.toggleUserStatus(actor, targetUserId, newStatus)
             if (res.isSuccess) {
                 _snackbarMessage.emit("Status updated to $newStatus")
+                syncFromBackend("ADMIN")
+            } else {
+                _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to update status")
             }
         }
     }
@@ -346,7 +364,8 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
         viewModelScope.launch {
             val res = repository.createGame(admin, title, category, minCoins, maxCoins, multiplier, apiLink)
             if (res.isSuccess) {
-                _snackbarMessage.emit("Custom game '${title}' published successfully")
+                _snackbarMessage.emit("Game '$title' published successfully")
+                syncFromBackend("ADMIN")
             } else {
                 _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to publish game")
             }
@@ -367,7 +386,8 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
         viewModelScope.launch {
             val res = repository.editGame(admin, gameId, title, category, minCoins, maxCoins, multiplier, apiLink)
             if (res.isSuccess) {
-                _snackbarMessage.emit("Game '${title}' updated successfully")
+                _snackbarMessage.emit("Game '$title' updated successfully")
+                syncFromBackend("ADMIN")
             } else {
                 _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to update game")
             }
@@ -381,6 +401,7 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
             val res = repository.toggleGameStatus(admin, gameId, newStatus)
             if (res.isSuccess) {
                 _snackbarMessage.emit("Game status updated to $newStatus")
+                syncFromBackend("ADMIN")
             } else {
                 _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to toggle game status")
             }
@@ -393,20 +414,21 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
         viewModelScope.launch {
             val res = repository.configureGameApi(admin, gameId, apiLink)
             if (res.isSuccess) {
-                _snackbarMessage.emit("Game API configured to $apiLink")
+                _snackbarMessage.emit("Game API configured successfully")
+                syncFromBackend("ADMIN")
             } else {
                 _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to configure API")
             }
         }
     }
 
-    fun placeGameEntry(gameId: String, option: String, coins: Long) {
+    fun placeGameEntry(gameId: String, option: String, coins: Long, optionId: String? = null) {
         val user = _currentUser.value ?: return
         viewModelScope.launch {
-            val res = repository.placeGameEntry(user, gameId, option, coins)
+            val res = repository.placeGameEntry(user, gameId, option, coins, optionId)
             if (res.isSuccess) {
                 _snackbarMessage.emit("Entry of $coins coins placed on [$option]!")
-                refreshCurrentUser()
+                syncFromBackend(user.role)
             } else {
                 _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Entry failed")
             }
@@ -420,14 +442,81 @@ class MahakalViewModel(private val repository: MahakalRepository) : ViewModel() 
             val res = repository.finalizeGameResult(admin, gameId, winningOption)
             if (res.isSuccess) {
                 _snackbarMessage.emit("Game settled! Winner: [$winningOption]. Rewards distributed.")
-                refreshCurrentUser()
+                syncFromBackend("ADMIN")
+            } else {
+                _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to finalize game result")
             }
         }
     }
 
+    fun cancelGame(gameId: String, reason: String) {
+        val admin = _currentUser.value ?: return
+        if (admin.role != "ADMIN") return
+        viewModelScope.launch {
+            val res = repository.cancelGame(admin, gameId, reason)
+            if (res.isSuccess) {
+                _snackbarMessage.emit("Game cancelled and entries refunded.")
+                syncFromBackend("ADMIN")
+            } else {
+                _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to cancel game")
+            }
+        }
+    }
+
+    private val _selectedGameEntries = MutableStateFlow<List<Map<String, Any>>>(emptyList())
+    val selectedGameEntries: StateFlow<List<Map<String, Any>>> = _selectedGameEntries.asStateFlow()
+
     fun markNotificationRead(id: String) {
         viewModelScope.launch {
-            repository.markNotificationRead(id)
+            val res = repository.markNotificationRead(id)
+            if (res.isFailure) {
+                _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to update notification")
+            }
+        }
+    }
+
+    fun resetAccountPassword(targetAccountId: String, newPassword: String) {
+        val actor = _currentUser.value ?: return
+        viewModelScope.launch {
+            val res = when (actor.role) {
+                "ADMIN" -> repository.adminResetPassword(targetAccountId, newPassword)
+                "AGENT" -> repository.agentResetUserPassword(targetAccountId, newPassword)
+                else -> Result.failure(Exception("Not authorized to reset passwords"))
+            }
+            if (res.isSuccess) {
+                _snackbarMessage.emit("Password reset! User must change it on next sign-in.")
+            } else {
+                _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to reset password")
+            }
+        }
+    }
+
+    fun agentToggleUserStatus(targetUser: UserEntity) {
+        val actor = _currentUser.value ?: return
+        if (actor.role != "AGENT") return
+        val newStatus = if (targetUser.status == "ACTIVE") "DISABLED" else "ACTIVE"
+        viewModelScope.launch {
+            val res = repository.agentUpdateUserStatus(targetUser.id, newStatus)
+            if (res.isSuccess) {
+                _snackbarMessage.emit("Player status updated to $newStatus")
+                syncFromBackend("AGENT")
+            } else {
+                _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to update player status")
+            }
+        }
+    }
+
+    fun loadGameEntries(gameId: String) {
+        val actor = _currentUser.value ?: return
+        if (actor.role != "ADMIN") return
+        viewModelScope.launch {
+            _selectedGameEntries.value = emptyList()
+            val res = repository.getAdminGameEntries(gameId)
+            if (res.isSuccess) {
+                _selectedGameEntries.value = res.getOrNull().orEmpty()
+            } else {
+                _snackbarMessage.emit(res.exceptionOrNull()?.message ?: "Failed to load entries")
+            }
         }
     }
 

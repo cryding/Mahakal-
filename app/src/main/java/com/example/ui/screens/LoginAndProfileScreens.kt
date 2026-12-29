@@ -135,7 +135,9 @@ fun LoginScreen(viewModel: MahakalViewModel) {
                     leadingIcon = { Icon(Icons.Default.Person, contentDescription = "Username", tint = GoldPrimary) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Text,
+                        keyboardType = KeyboardType.Ascii,
+                        autoCorrectEnabled = false,
+                        capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.None,
                         imeAction = ImeAction.Next
                     ),
                     modifier = Modifier.fillMaxWidth().testTag("username_input"),
@@ -284,4 +286,211 @@ fun ProfileDialog(
             }
         }
     )
+}
+
+@Composable
+fun ChangePasswordDialog(
+    title: String = "Change Password",
+    onDismiss: () -> Unit,
+    onSubmit: (currentPassword: String, newPassword: String) -> Unit
+) {
+    var currentPass by remember { mutableStateOf("") }
+    var newPass by remember { mutableStateOf("") }
+    var confirmPass by remember { mutableStateOf("") }
+    var isCurrentVisible by remember { mutableStateOf(false) }
+    var isNewVisible by remember { mutableStateOf(false) }
+    var localError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = DarkSurfaceCard,
+        title = { Text(title, color = GoldPrimary, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = currentPass,
+                    onValueChange = { currentPass = it; localError = null },
+                    label = { Text("Current Password") },
+                    singleLine = true,
+                    visualTransformation = if (isCurrentVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { isCurrentVisible = !isCurrentVisible }) {
+                            Icon(if (isCurrentVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = GoldPrimary,
+                        unfocusedBorderColor = BorderStroke,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    )
+                )
+                OutlinedTextField(
+                    value = newPass,
+                    onValueChange = { newPass = it; localError = null },
+                    label = { Text("New Password (min 8 chars)") },
+                    singleLine = true,
+                    visualTransformation = if (isNewVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { isNewVisible = !isNewVisible }) {
+                            Icon(if (isNewVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = GoldPrimary,
+                        unfocusedBorderColor = BorderStroke,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    )
+                )
+                OutlinedTextField(
+                    value = confirmPass,
+                    onValueChange = { confirmPass = it; localError = null },
+                    label = { Text("Confirm New Password") },
+                    singleLine = true,
+                    visualTransformation = if (isNewVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = GoldPrimary,
+                        unfocusedBorderColor = BorderStroke,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    )
+                )
+                if (localError != null) {
+                    Text(localError!!, color = CrimsonRed, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    when {
+                        currentPass.isBlank() -> localError = "Current password is required."
+                        newPass.length < 8 -> localError = "New password must be at least 8 characters."
+                        newPass != confirmPass -> localError = "New passwords do not match."
+                        else -> {
+                            onSubmit(currentPass, newPass)
+                            onDismiss()
+                        }
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary, contentColor = Color.Black)
+            ) {
+                Text("UPDATE", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("CANCEL", color = TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+fun ForcePasswordChangeScreen(
+    user: UserEntity,
+    onSubmit: (currentPassword: String, newPassword: String) -> Unit,
+    onLogout: () -> Unit
+) {
+    var currentPass by remember { mutableStateOf("") }
+    var newPass by remember { mutableStateOf("") }
+    var confirmPass by remember { mutableStateOf("") }
+    var localError by remember { mutableStateOf<String?>(null) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(DarkBackground)
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = DarkSurfaceCard),
+            shape = RoundedCornerShape(20.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, BorderStroke)
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(Icons.Default.Shield, contentDescription = null, tint = GoldPrimary, modifier = Modifier.size(40.dp))
+                Text("Security Update Required", color = GoldPrimary, fontWeight = FontWeight.Black, fontSize = 20.sp)
+                Text(
+                    text = "Welcome @${user.username}. Please update your temporary password before continuing.",
+                    color = TextSecondary,
+                    fontSize = 13.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+                OutlinedTextField(
+                    value = currentPass,
+                    onValueChange = { currentPass = it; localError = null },
+                    label = { Text("Current / Temporary Password") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = GoldPrimary,
+                        unfocusedBorderColor = BorderStroke,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    )
+                )
+                OutlinedTextField(
+                    value = newPass,
+                    onValueChange = { newPass = it; localError = null },
+                    label = { Text("New Password (min 8 characters)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = GoldPrimary,
+                        unfocusedBorderColor = BorderStroke,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    )
+                )
+                OutlinedTextField(
+                    value = confirmPass,
+                    onValueChange = { confirmPass = it; localError = null },
+                    label = { Text("Confirm New Password") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = GoldPrimary,
+                        unfocusedBorderColor = BorderStroke,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    )
+                )
+                if (localError != null) {
+                    Text(localError!!, color = CrimsonRed, style = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth())
+                }
+                Button(
+                    onClick = {
+                        when {
+                            currentPass.isBlank() -> localError = "Enter your current password."
+                            newPass.length < 8 -> localError = "New password must be at least 8 characters."
+                            newPass != confirmPass -> localError = "New passwords do not match."
+                            else -> onSubmit(currentPass, newPass)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary, contentColor = Color.Black),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("UPDATE PASSWORD & CONTINUE", fontWeight = FontWeight.Bold)
+                }
+                TextButton(onClick = onLogout) {
+                    Text("LOGOUT", color = CrimsonRed, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
 }

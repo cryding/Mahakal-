@@ -25,9 +25,11 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ExitToApp
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.AlertDialog
@@ -89,6 +91,7 @@ fun AgentDashboardView(
     var showOnboardDialog by remember { mutableStateOf(false) }
     var showTransferDialog by remember { mutableStateOf<UserEntity?>(null) }
     var showDeductDialog by remember { mutableStateOf<UserEntity?>(null) }
+    var showPickTransferRecipient by remember { mutableStateOf(false) }
     var showUserDetailsDialog by remember { mutableStateOf<UserEntity?>(null) }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -96,7 +99,7 @@ fun AgentDashboardView(
             user = agent,
             onTransferCoins = {
                 if (downlineUsers.isNotEmpty()) {
-                    showTransferDialog = downlineUsers.first()
+                    showPickTransferRecipient = true
                 }
             }
         )
@@ -239,7 +242,8 @@ fun AgentDashboardView(
     if (showOnboardDialog) {
         var username by remember { mutableStateOf("") }
         var fullName by remember { mutableStateOf("") }
-        var initialCoins by remember { mutableStateOf("10000") }
+        var password by remember { mutableStateOf("") }
+        var initialCoins by remember { mutableStateOf("0") }
 
         AlertDialog(
             onDismissRequest = { showOnboardDialog = false },
@@ -247,7 +251,7 @@ fun AgentDashboardView(
             title = { Text("Register Player Under Agent", color = GoldPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("The initial coins will be deducted from your Agent balance.", color = TextSecondary, fontSize = 13.sp)
+                    Text("Optional initial coins are transferred from your Agent balance.", color = TextSecondary, fontSize = 13.sp)
                     OutlinedTextField(
                         value = username,
                         onValueChange = { username = it },
@@ -273,9 +277,23 @@ fun AgentDashboardView(
                         )
                     )
                     OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("Temporary Password (min 8 chars)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("onboard_password_dialog_input"),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = GoldPrimary,
+                            unfocusedBorderColor = BorderStroke,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        )
+                    )
+                    OutlinedTextField(
                         value = initialCoins,
                         onValueChange = { initialCoins = it },
-                        label = { Text("Coins to Credit") },
+                        label = { Text("Initial Coins to Credit") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth().testTag("onboard_coins_input"),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -291,11 +309,12 @@ fun AgentDashboardView(
                 Button(
                     onClick = {
                         val coins = initialCoins.toLongOrNull() ?: 0L
-                        if (username.isNotBlank() && coins > 0) {
-                            viewModel.createUserUnderAgent(username, fullName, coins)
+                        if (username.isNotBlank() && password.length >= 8 && coins >= 0L) {
+                            viewModel.createUserUnderAgent(username, fullName.ifBlank { username }, coins, password)
                             showOnboardDialog = false
                         }
                     },
+                    enabled = username.isNotBlank() && password.length >= 8,
                     colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary, contentColor = Color.Black),
                     modifier = Modifier.testTag("confirm_onboard_button")
                 ) {
@@ -436,7 +455,21 @@ fun AgentDashboardView(
     showUserDetailsDialog?.let { targetUser ->
         UserDetailsDialog(
             user = targetUser,
-            onDismiss = { showUserDetailsDialog = null }
+            onDismiss = { showUserDetailsDialog = null },
+            onResetPassword = { newPw -> viewModel.resetAccountPassword(targetUser.id, newPw) },
+            onToggleStatus = { viewModel.agentToggleUserStatus(targetUser) }
+        )
+    }
+
+    if (showPickTransferRecipient) {
+        RecipientPickerDialog(
+            title = "Select Player to Credit",
+            recipients = downlineUsers,
+            onDismiss = { showPickTransferRecipient = false },
+            onSelect = {
+                showPickTransferRecipient = false
+                showTransferDialog = it
+            }
         )
     }
 }
@@ -448,6 +481,8 @@ fun AgentDashboardScreen(
 ) {
     val downlineUsers by viewModel.agentUsers.collectAsState()
     val transactions by viewModel.userTransactions.collectAsState()
+    val notifications by viewModel.userNotifications.collectAsState()
+    val unreadCount = notifications.count { !it.isRead }
     var selectedTab by remember { mutableIntStateOf(0) }
 
     val tabTitles = listOf(
@@ -465,7 +500,11 @@ fun AgentDashboardScreen(
 
     var showTransferDialog by remember { mutableStateOf<UserEntity?>(null) }
     var showDeductDialog by remember { mutableStateOf<UserEntity?>(null) }
+    var showPickTransferRecipient by remember { mutableStateOf(false) }
+    var showPickDeductRecipient by remember { mutableStateOf(false) }
     var showUserDetailsDialog by remember { mutableStateOf<UserEntity?>(null) }
+    var showChangePasswordDialog by remember { mutableStateOf(false) }
+    var showNotificationsDialog by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -506,6 +545,22 @@ fun AgentDashboardScreen(
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.material3.BadgedBox(
+                        badge = {
+                            if (unreadCount > 0) {
+                                androidx.compose.material3.Badge(containerColor = CrimsonRed, contentColor = Color.White) {
+                                    Text("$unreadCount")
+                                }
+                            }
+                        }
+                    ) {
+                        IconButton(
+                            onClick = { showNotificationsDialog = true },
+                            modifier = Modifier.testTag("agent_notifications_button")
+                        ) {
+                            Icon(Icons.Default.Notifications, contentDescription = "Notifications", tint = GoldPrimary)
+                        }
+                    }
                     IconButton(
                         onClick = { viewModel.syncFromBackend("AGENT") },
                         modifier = Modifier.testTag("agent_sync_button")
@@ -532,7 +587,7 @@ fun AgentDashboardScreen(
                 user = agent,
                 onTransferCoins = {
                     if (downlineUsers.isNotEmpty()) {
-                        showTransferDialog = downlineUsers.first()
+                        showPickTransferRecipient = true
                     }
                 }
             )
@@ -572,7 +627,7 @@ fun AgentDashboardScreen(
                     agent = agent,
                     downlineUsers = downlineUsers,
                     onNavigateToTab = { selectedTab = it },
-                    onTransferCoins = { if (downlineUsers.isNotEmpty()) showTransferDialog = downlineUsers.first() }
+                    onTransferCoins = { if (downlineUsers.isNotEmpty()) showPickTransferRecipient = true }
                 )
                 1 -> AgentMyUsersTab(
                     downlineUsers = downlineUsers,
@@ -588,8 +643,8 @@ fun AgentDashboardScreen(
                 3 -> AgentCoinMgmtTab(
                     agent = agent,
                     downlineUsers = downlineUsers,
-                    onTransferCoins = { if (downlineUsers.isNotEmpty()) showTransferDialog = downlineUsers.first() },
-                    onDeductCoins = { if (downlineUsers.isNotEmpty()) showDeductDialog = downlineUsers.first() }
+                    onTransferCoins = { if (downlineUsers.isNotEmpty()) showPickTransferRecipient = true },
+                    onDeductCoins = { if (downlineUsers.isNotEmpty()) showPickDeductRecipient = true }
                 )
                 4 -> LedgerView(
                     transactions = transactions,
@@ -599,7 +654,8 @@ fun AgentDashboardScreen(
                     agent = agent,
                     downlineCount = downlineUsers.size,
                     onLogout = { viewModel.logout() },
-                    onSyncServer = { viewModel.syncFromBackend("AGENT") }
+                    onSyncServer = { viewModel.syncFromBackend("AGENT") },
+                    onChangePassword = { showChangePasswordDialog = true }
                 )
             }
         }
@@ -732,7 +788,62 @@ fun AgentDashboardScreen(
     showUserDetailsDialog?.let { targetUser ->
         UserDetailsDialog(
             user = targetUser,
-            onDismiss = { showUserDetailsDialog = null }
+            onDismiss = { showUserDetailsDialog = null },
+            onResetPassword = { newPw -> viewModel.resetAccountPassword(targetUser.id, newPw) },
+            onToggleStatus = { viewModel.agentToggleUserStatus(targetUser) }
+        )
+    }
+
+    if (showPickTransferRecipient) {
+        RecipientPickerDialog(
+            title = "Select Player to Credit",
+            recipients = downlineUsers,
+            onDismiss = { showPickTransferRecipient = false },
+            onSelect = {
+                showPickTransferRecipient = false
+                showTransferDialog = it
+            }
+        )
+    }
+
+    if (showPickDeductRecipient) {
+        RecipientPickerDialog(
+            title = "Select Player to Recall Coins",
+            recipients = downlineUsers,
+            onDismiss = { showPickDeductRecipient = false },
+            onSelect = {
+                showPickDeductRecipient = false
+                showDeductDialog = it
+            }
+        )
+    }
+
+    if (showNotificationsDialog) {
+        AlertDialog(
+            onDismissRequest = { showNotificationsDialog = false },
+            containerColor = DarkSurfaceCard,
+            title = { Text("Notifications ($unreadCount unread)", color = GoldPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Box(modifier = Modifier.fillMaxWidth().height(280.dp)) {
+                    NotificationsView(
+                        notifications = notifications,
+                        onMarkRead = { viewModel.markNotificationRead(it) }
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showNotificationsDialog = false }) {
+                    Text("CLOSE", color = GoldPrimary, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    if (showChangePasswordDialog) {
+        ChangePasswordDialog(
+            title = "Change Agent Password",
+            onDismiss = { showChangePasswordDialog = false },
+            onSubmit = { oldPass, newPass -> viewModel.changePassword(oldPass, newPass) }
         )
     }
 }
@@ -902,20 +1013,50 @@ fun AgentMyUsersTab(
     onDeductCoins: (UserEntity) -> Unit,
     onViewDetails: (UserEntity) -> Unit
 ) {
+    var searchQuery by remember { mutableStateOf("") }
+    val filteredUsers = remember(downlineUsers, searchQuery) {
+        val q = searchQuery.trim().lowercase(Locale.US)
+        if (q.isEmpty()) downlineUsers
+        else downlineUsers.filter {
+            it.fullName.lowercase(Locale.US).contains(q) ||
+                it.username.lowercase(Locale.US).contains(q) ||
+                it.status.lowercase(Locale.US).contains(q)
+        }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
             Text(
-                text = "SUBORDINATED USERS (${downlineUsers.size})",
+                text = "SUBORDINATED USERS (${filteredUsers.size}/${downlineUsers.size})",
                 style = MaterialTheme.typography.titleMedium,
                 color = GoldLight,
                 fontWeight = FontWeight.Bold
             )
         }
 
-        if (downlineUsers.isEmpty()) {
+        if (downlineUsers.isNotEmpty()) {
+            item {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    label = { Text("Search players by name, @id, or status") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = TextSecondary) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("agent_users_search"),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = GoldPrimary,
+                        unfocusedBorderColor = BorderStroke,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    )
+                )
+            }
+        }
+
+        if (filteredUsers.isEmpty()) {
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -924,12 +1065,16 @@ fun AgentMyUsersTab(
                     border = androidx.compose.foundation.BorderStroke(1.dp, BorderStroke)
                 ) {
                     Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                        Text("No users found under your agency. Use 'Onboard User' to add new players.", color = TextSecondary)
+                        Text(
+                            if (downlineUsers.isEmpty()) "No users found under your agency. Use 'Onboard User' to add new players."
+                            else "No players match \"$searchQuery\".",
+                            color = TextSecondary
+                        )
                     }
                 }
             }
         } else {
-            items(downlineUsers) { player ->
+            items(filteredUsers) { player ->
                 Card(
                     modifier = Modifier.fillMaxWidth().clickable { onViewDetails(player) },
                     colors = CardDefaults.cardColors(containerColor = DarkSurfaceCard),
@@ -1104,12 +1249,12 @@ fun AgentOnboardUserTab(
 
                     Button(
                         onClick = {
-                            if (username.isNotBlank() && password.isNotBlank() && fullName.isNotBlank()) {
-                                viewModel.createUserUnderAgent(username, fullName, initialCoins.toLongOrNull() ?: 1000L)
+                            if (username.isNotBlank() && password.length >= 8 && fullName.isNotBlank()) {
+                                viewModel.createUserUnderAgent(username, fullName, initialCoins.toLongOrNull() ?: 0L, password)
                                 onUserCreated()
                             }
                         },
-                        enabled = username.isNotBlank() && password.isNotBlank() && fullName.isNotBlank(),
+                        enabled = username.isNotBlank() && password.length >= 8 && fullName.isNotBlank(),
                         colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary, contentColor = Color.Black),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth().height(48.dp).testTag("submit_onboard_user_btn")
@@ -1212,7 +1357,8 @@ fun AgentProfileTab(
     agent: UserEntity,
     downlineCount: Int,
     onLogout: () -> Unit,
-    onSyncServer: () -> Unit
+    onSyncServer: () -> Unit,
+    onChangePassword: () -> Unit = {}
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -1290,6 +1436,15 @@ fun AgentProfileTab(
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
+
+                    Button(
+                        onClick = onChangePassword,
+                        colors = ButtonDefaults.buttonColors(containerColor = DarkBackground, contentColor = GoldLight),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, BorderStroke),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("CHANGE PASSWORD", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
 
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(

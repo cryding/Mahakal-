@@ -81,7 +81,7 @@ interface GameDao {
     @Query("SELECT * FROM games ORDER BY createdAt DESC")
     fun getAllGames(): Flow<List<GameEntity>>
 
-    @Query("SELECT * FROM games WHERE status = 'OPEN' ORDER BY createdAt DESC")
+    @Query("SELECT * FROM games WHERE status IN ('OPEN', 'ACTIVE', 'SCHEDULED') ORDER BY createdAt DESC")
     fun getActiveGames(): Flow<List<GameEntity>>
 
     @Query("SELECT * FROM games WHERE id = :gameId")
@@ -105,7 +105,7 @@ interface GameDao {
     @Query("SELECT * FROM game_entries WHERE gameId = :gameId ORDER BY createdAt DESC")
     fun getEntriesForGame(gameId: String): Flow<List<GameEntryEntity>>
 
-    @Query("SELECT * FROM game_entries WHERE gameId = :gameId AND status = 'PENDING'")
+    @Query("SELECT * FROM game_entries WHERE gameId = :gameId AND status IN ('PENDING', 'CONFIRMED')")
     suspend fun getPendingEntriesForGame(gameId: String): List<GameEntryEntity>
 
     @Query("SELECT * FROM game_entries ORDER BY createdAt DESC LIMIT 50")

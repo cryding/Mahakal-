@@ -43,7 +43,8 @@ data class GameEntity(
     val winningOption: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val closesAt: Long = System.currentTimeMillis() + 3600000,
-    val apiLink: String = ""
+    val apiLink: String = "",
+    val optionsJson: String = "[]"
 )
 
 @Entity(tableName = "game_entries")

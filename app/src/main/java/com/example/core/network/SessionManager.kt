@@ -59,6 +59,14 @@ class SessionManager(private val secureStorage: SecureTokenStorage) {
         _authState.value = AuthState.Error(message, statusCode)
     }
 
+    fun clearMustChangePassword() {
+        val current = _authState.value
+        val token = secureStorage.getAccessToken()
+        if (current is AuthState.PasswordChangeRequired && !token.isNullOrBlank()) {
+            _authState.value = AuthState.Authenticated(current.user.copy(mustChangePassword = false), token)
+        }
+    }
+
     fun clearSession() {
         secureStorage.clearSession()
         _authState.value = AuthState.Unauthenticated

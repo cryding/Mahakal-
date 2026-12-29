@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MAHAKAL — Virtual Coin &amp; Prediction Console</title>
+  <meta name="description" content="Authoritative hierarchical virtual coin ledger, RBAC control console, and prediction game arena." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23d9a94b'/%3E%3Ctext x='50%25' y='56%25' text-anchor='middle' dominant-baseline='middle' font-family='system-ui,sans-serif' font-size='38' font-weight='800' fill='%230b0d10'%3EM%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Auth View -->
+  <main id="auth-view" class="auth-shell">
+    <section class="auth-card" aria-labelledby="brand-title">
+      <div class="brand-mark" aria-hidden="true">M</div>
+      <h1 id="brand-title" class="brand-title">MAHAKAL</h1>
+      <p class="brand-subtitle">Authoritative Virtual Coin &amp; Prediction Console</p>
+
+      <div id="auth-error" class="alert alert-danger hidden" role="alert"></div>
+
+      <form id="login-form" class="stack-md" autocomplete="on">
+        <label class="field">
+          <span>Login ID</span>
+          <input id="login-id" name="username" type="text" autocomplete="username" required placeholder="Enter your account ID" />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <div class="password-wrap">
+            <input id="login-password" name="password" type="password" autocomplete="current-password" required placeholder="Enter your password" />
+            <button id="toggle-login-pw" type="button" class="icon-btn" aria-label="Show or hide password">Show</button>
+          </div>
+        </label>
+        <button id="login-submit" type="submit" class="btn btn-primary btn-block">Sign In</button>
+      </form>
+
+      <p class="auth-footnote">Non-monetary virtual coins only. Sessions are protected by rotating tokens and server-side RBAC.</p>
+    </section>
+  </main>
+
+  <!-- Force Password Change View -->
+  <main id="force-pw-view" class="auth-shell hidden">
+    <section class="auth-card" aria-labelledby="force-pw-title">
+      <div class="brand-mark" aria-hidden="true">!</div>
+      <h1 id="force-pw-title" class="brand-title">Update Password</h1>
+      <p id="force-pw-desc" class="brand-subtitle">You must replace your temporary password before continuing.</p>
+      <div id="force-pw-error" class="alert alert-danger hidden" role="alert"></div>
+      <form id="force-pw-form" class="stack-md">
+        <label class="field">
+          <span>Current / Temporary Password</span>
+          <input id="fpw-current" type="password" autocomplete="current-password" required />
+        </label>
+        <label class="field">
+          <span>New Password (min 8 chars)</span>
+          <input id="fpw-new" type="password" autocomplete="new-password" minlength="8" required />
+        </label>
+        <label class="field">
+          <span>Confirm New Password</span>
+          <input id="fpw-confirm" type="password" autocomplete="new-password" minlength="8" required />
+        </label>
+        <button type="submit" class="btn btn-primary btn-block">Save &amp; Continue</button>
+        <button id="fpw-logout" type="button" class="btn btn-ghost btn-block">Sign Out</button>
+      </form>
+    </section>
+  </main>
+
+  <!-- Authenticated App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside id="sidebar" class="sidebar" aria-label="Main navigation">
+      <div class="sidebar-brand">
+        <div class="brand-mark brand-mark-sm" aria-hidden="true">M</div>
+        <div>
+          <div class="sidebar-title">MAHAKAL</div>
+          <div id="sidebar-role-label" class="sidebar-role">PORTAL</div>
+        </div>
+      </div>
+      <nav id="sidebar-nav" class="nav-list"></nav>
+      <div class="sidebar-footer">
+        <div class="user-summary">
+          <div id="sidebar-user-name" class="user-name">Account</div>
+          <div id="sidebar-user-login" class="user-login">@id</div>
+        </div>
+        <button id="btn-logout" type="button" class="btn btn-danger-outline btn-sm btn-block">Sign Out</button>
+      </div>
+    </aside>
+
+    <div class="main-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-menu" type="button" class="btn btn-ghost btn-sm mobile-only" aria-label="Toggle navigation">Menu</button>
+          <h1 id="page-title" class="page-title">Overview</h1>
+        </div>
+        <div class="topbar-right">
+          <div class="balance-chip" aria-live="polite">
+            <span class="balance-label">Balance</span>
+            <strong id="topbar-balance">0</strong>
+            <span class="balance-unit">coins</span>
+          </div>
+          <button id="btn-refresh" type="button" class="btn btn-ghost btn-sm">Sync</button>
+          <button id="btn-notifications" type="button" class="btn btn-ghost btn-sm">
+            Alerts <span id="notif-badge" class="badge hidden">0</span>
+          </button>
+        </div>
+      </header>
+
+      <main id="content-area" class="content-area" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <!-- Reusable Dialog -->
+  <dialog id="app-dialog" class="modal">
+    <form method="dialog" class="modal-surface" id="modal-form">
+      <header class="modal-header">
+        <h2 id="modal-title" class="modal-title">Action</h2>
+        <button type="button" id="modal-close" class="icon-btn" aria-label="Close dialog">&times;</button>
+      </header>
+      <div id="modal-error" class="alert alert-danger hidden" role="alert"></div>
+      <div id="modal-body" class="modal-body"></div>
+      <footer id="modal-footer" class="modal-footer"></footer>
+    </form>
+  </dialog>
+
+  <!-- Toast Container -->
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
