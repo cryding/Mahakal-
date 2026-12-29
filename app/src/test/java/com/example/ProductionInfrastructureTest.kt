@@ -90,7 +90,10 @@ class ProductionInfrastructureTest {
         assertNotNull(env)
         val baseUrl = ApiConfig.getBaseUrl()
         assertTrue(baseUrl.startsWith("https://"))
-        assertTrue(baseUrl.contains("mahakal.internal"))
+        assertTrue(!baseUrl.contains("mahakal.internal"))
+        assertTrue(!baseUrl.contains("127.0.0.1"))
+        assertTrue(!baseUrl.contains("10.0.2.2"))
+        assertTrue(!baseUrl.contains("localhost"))
 
         val dbName = ApiConfig.getDatabaseName()
         assertTrue(dbName.endsWith(".db"))
