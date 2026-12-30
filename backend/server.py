@@ -881,7 +881,7 @@ class MahakalApiHandler(BaseHTTPRequestHandler):
             self._send_json(200 if db_ok else 503, {
                 "status": "OK" if db_ok else "DEGRADED",
                 "timestamp": int(time.time() * 1000),
-                "version": "1.0.2",
+                "version": "1.0.3",
                 "database": "UP (PostgreSQL Supabase)" if db_ok else "DOWN",
                 "checks": {"postgres": "UP" if db_ok else "DOWN", "ssl": "TLSv1.3", "pool": "HEALTHY" if db_ok else "UNAVAILABLE"},
             })
