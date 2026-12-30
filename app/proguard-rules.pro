@@ -36,6 +36,7 @@
     @kotlinx.serialization.SerialName <fields>;
 }
 
-# Preserve Data Models
+# Preserve Data Models & Network DTOs
+-keep class com.example.backend.model.** { *; }
 -keep class com.example.data.models.** { *; }
 -keep class com.example.data.local.** { *; }

@@ -59,7 +59,7 @@ On startup against a fresh empty database, `backend/server.py` automatically app
 ## Android Release Identity
 
 - `applicationId`: `com.aistudio.mahakal.ledger`
-- `versionName`: `1.0.2` (`versionCode = 3`)
+- `versionName`: `1.0.3` (`versionCode = 4`)
 - Backend URL: `https://mahakal-qo14.onrender.com`
 - CI Pipeline: `.github/workflows/ci.yml`
 - Signed Release Pipeline: `.github/workflows/android-release.yml`

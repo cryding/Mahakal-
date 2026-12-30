@@ -1,6 +1,25 @@
 # MAHAKAL Release Notes
 
 **Application**: MAHAKAL Enterprise Virtual Coin Management & Prediction Platform  
+**Version**: 1.0.3 (Build 4)  
+**Release Date**: 2026-12-30  
+**Environment**: Production  
+**Backend**: `https://mahakal-qo14.onrender.com` (Supabase PostgreSQL over TLSv1.3)  
+**Classification**: Strictly Non-Monetary Virtual Coin Platform
+
+---
+
+## What's New in v1.0.3 (Build 4)
+- **Authentication & Sessions**: Case-insensitive login IDs, disabled username auto-capitalization/autocorrect, automatic OkHttp 401 refresh-token rotation, Render cold-start timeouts (`30s` connect / `65s` read), preserved sessions on transient `502`/`503` errors, enforced `mustChangePassword` flow, and clear server-backed error messages (replacing the old generic login failure message).
+- **Double-Entry Virtual Coin Currency**: True double-entry recalls on `POST /v1/wallets/deduct` (coins return to the caller's wallet unless `burn: true`), plus Admin-only idempotent `POST /v1/admin/wallets/mint` for virtual coin treasury top-ups.
+- **Games & Contests**: `24h` default entry window, automatic `+24h` deadline extension on reopen, `is_entry_open` / `is_expired` indicators, `minCoins <= maxCoins` validation on edit, `"66"` added to `JODI_PAIR`, optionCode/optionId matching, and Admin `ENTRIES` inspection dialog.
+- **Admin / Agent / Player UX**: Notification bell/badge + mark-read modal, searchable recipient picker (replacing hardcoded `.first()` targets), search filters on agent/user lists, and status/reset-password controls inside account details.
+- **Built-in Web Control Console**: Served at `/` and `/app` with Admin, Agent, and Player portals.
+- **Server & Hosting**: URL-decoded `DATABASE_URL` credentials for SCRAM-SHA-256, socket liveness ping/reconnect, automatic V1 schema bootstrap for empty databases, and `schema_migrations` tracking.
+
+---
+
+## Previous Release Notes (v1.0.0)
 **Version**: 1.0.0 (Build 1)  
 **Release Date**: 2026-09-22  
 **Environment**: Production Ready (RC-1)  
