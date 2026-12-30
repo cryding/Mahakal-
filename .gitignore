@@ -24,3 +24,5 @@ release-artifacts/
 app/build/
 .build-outputs/
 secrets_transfer/
+__pycache__/
+*.py[cod]

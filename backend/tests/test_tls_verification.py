@@ -41,7 +41,11 @@ def test_untrusted_ca_rejected():
     host = "db.dgnpxzpftsmuxgorwahh.supabase.co"
     port = 5432
     try:
-        sock = socket.create_connection((host, port), timeout=5)
+        try:
+            sock = socket.create_connection((host, port), timeout=5)
+        except OSError:
+            print("SKIP: Network connection to Supabase host not reachable in test sandbox")
+            return
         sock.sendall(struct.pack('!II', 8, 80877103))
         sock.recv(1)
         
@@ -56,8 +60,6 @@ def test_untrusted_ca_rejected():
             print("PASS: Untrusted certificate correctly rejected by CERT_REQUIRED verification")
         finally:
             sock.close()
-    except (socket.gaierror, TimeoutError, ConnectionRefusedError):
-        print("SKIP: Network connection to Supabase host not reachable in test sandbox")
     finally:
         if os.path.exists("/tmp/untrusted_test_ca.crt"):
             os.remove("/tmp/untrusted_test_ca.crt")
@@ -69,22 +71,23 @@ def test_hostname_mismatch_rejected():
     port = 5432
     try:
         sock = socket.create_connection((host, port), timeout=5)
-        sock.sendall(struct.pack('!II', 8, 80877103))
-        sock.recv(1)
-        
-        ctx = ssl.create_default_context(cafile=ca_file)
-        ctx.check_hostname = True
-        ctx.verify_mode = ssl.CERT_REQUIRED
-        
-        try:
-            ctx.wrap_socket(sock, server_hostname="invalid-host.supabase.co")
-            raise AssertionError("Mismatched hostname was unexpectedly accepted!")
-        except (ssl.SSLCertVerificationError, ssl.CertificateError):
-            print("PASS: Hostname mismatch correctly rejected by check_hostname=True")
-        finally:
-            sock.close()
-    except (socket.gaierror, TimeoutError, ConnectionRefusedError):
+    except OSError:
         print("SKIP: Network connection to Supabase host not reachable in test sandbox")
+        return
+    sock.sendall(struct.pack('!II', 8, 80877103))
+    sock.recv(1)
+    
+    ctx = ssl.create_default_context(cafile=ca_file)
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    
+    try:
+        ctx.wrap_socket(sock, server_hostname="invalid-host.supabase.co")
+        raise AssertionError("Mismatched hostname was unexpectedly accepted!")
+    except (ssl.SSLCertVerificationError, ssl.CertificateError):
+        print("PASS: Hostname mismatch correctly rejected by check_hostname=True")
+    finally:
+        sock.close()
 
 def test_live_database_connection():
     print("\n--- 5. Testing Verified Live Database Connection ---")
